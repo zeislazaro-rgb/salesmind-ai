@@ -43,3 +43,12 @@ npm run dev
 ## Licença
 
 MIT
+## Deploy na Cloudflare (Workers)
+
+Um único Worker serve a tela (Next.js exportado) e a API em `/api/*`, com IA do Workers AI.
+
+- Build command: `cd apps/web && npm install && npx next build`
+- Deploy command: `npx wrangler deploy`
+- Rotas: `/api/health`, `/api/chat` (POST `{ "message": "..." }`)
+
+Pendente antes de abrir ao público: login de verdade, limite de uso por usuário e área de administração.
