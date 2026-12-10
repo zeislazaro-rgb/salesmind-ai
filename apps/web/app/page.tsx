@@ -20,6 +20,19 @@ interface Conversation {
   messages: Message[];
   updatedAt: number;
 }
+interface SessionUser {
+  email: string;
+  name: string;
+  role: 'admin' | 'user';
+  status: string;
+  chatLimit: number | null;
+  imageLimit: number | null;
+}
+interface AdminUser extends SessionUser {
+  createdAt: string;
+  lastLogin?: string;
+  usage: { chat: number; image: number };
+}
 interface Tool {
   id: string;
   icon: string;
@@ -88,11 +101,12 @@ const store = {
   },
 };
 
-function saveConversations(list: Conversation[]) {
+// Conversas ficam no aparelho, separadas por conta.
+function saveConversations(key: string, list: Conversation[]) {
   const trimmed = list.slice(0, 50);
-  if (store.set('sm_convs', trimmed)) return;
+  if (store.set(key, trimmed)) return;
   // Sem espaço: guarda sem as imagens (elas são o que mais pesa).
-  store.set('sm_convs', trimmed.map((c) => ({ ...c, messages: c.messages.map((m) => ({ ...m, image: undefined })) })));
+  store.set(key, trimmed.map((c) => ({ ...c, messages: c.messages.map((m) => ({ ...m, image: undefined })) })));
 }
 
 function download(filename: string, content: BlobPart, type: string) {
@@ -196,10 +210,12 @@ export default function Home() {
   const [pendingImage, setPendingImage] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [drawer, setDrawer] = useState(false);
-  const [password, setPassword] = useState('');
-  const [needPassword, setNeedPassword] = useState(false);
-  const [pwInput, setPwInput] = useState('');
-  const [pwError, setPwError] = useState('');
+  const [token, setToken] = useState('');
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [usage, setUsage] = useState({ chat: 0, image: 0 });
+  const [pendingCount, setPendingCount] = useState(0);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [modelInfo, setModelInfo] = useState('');
   const [listening, setListening] = useState(false);
   const [toast, setToast] = useState('');
@@ -216,24 +232,60 @@ export default function Home() {
 
   // Carrega conversas e senha salvas no aparelho.
   useEffect(() => {
-    const convs = store.get<Conversation[]>('sm_convs', []);
-    setConversations(convs);
-    setCurrentId(convs[0]?.id || '');
-    const pw = store.get<string>('sm_pw', '');
-    setPassword(pw);
+    const t = store.get<string>('sm_token', '');
+    setToken(t);
     fetch('/api/health')
       .then((r) => r.json())
-      .then((h) => {
-        setModelInfo(h.textModel || '');
-        if (h.passwordRequired && !pw) setNeedPassword(true);
-      })
+      .then((h) => setModelInfo(h.textModel || ''))
       .catch(() => {});
+    if (t) refreshMe(t).finally(() => setAuthChecked(true));
+    else setAuthChecked(true);
     setReady(true);
   }, []);
 
+  async function refreshMe(t = token) {
+    try {
+      const res = await fetch('/api/auth/me', { method: 'POST', headers: { Authorization: `Bearer ${t}` } });
+      if (res.status === 401) return logout(false);
+      const data = await res.json();
+      if (data.user) {
+        setUser(data.user);
+        setUsage(data.usage || { chat: 0, image: 0 });
+        setPendingCount(data.pending || 0);
+      }
+    } catch {
+      /* sem conexão: mantém o que tem */
+    }
+  }
+
+  function onLoggedIn(t: string, u: SessionUser) {
+    store.set('sm_token', t);
+    setToken(t);
+    setUser(u);
+    refreshMe(t);
+  }
+
+  function logout(callServer = true) {
+    if (callServer && token) fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+    store.del('sm_token');
+    setToken('');
+    setUser(null);
+    setDrawer(false);
+    setAdminOpen(false);
+  }
+
+  const convKey = user ? `sm_convs:${user.email}` : '';
+  const [loadedKey, setLoadedKey] = useState('');
   useEffect(() => {
-    if (ready) saveConversations(conversations);
-  }, [conversations, ready]);
+    if (!convKey) return;
+    const convs = store.get<Conversation[]>(convKey, []);
+    setConversations(convs);
+    setCurrentId(convs[0]?.id || '');
+    setLoadedKey(convKey);
+  }, [convKey]);
+  useEffect(() => {
+    if (ready && convKey && loadedKey === convKey) saveConversations(convKey, conversations);
+  }, [conversations, ready, convKey, loadedKey]);
 
   useEffect(() => {
     if (messages.length) endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -324,13 +376,13 @@ export default function Home() {
   async function apiFetch(path: string, body: unknown, signal?: AbortSignal) {
     const res = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-App-Password': password },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
       signal,
     });
     if (res.status === 401) {
-      setNeedPassword(true);
-      throw new Error('Senha necessária');
+      logout(false);
+      throw new Error('Sua sessão expirou. Entre de novo.');
     }
     return res;
   }
@@ -438,20 +490,7 @@ export default function Home() {
     } finally {
       setLoading(false);
       abortRef.current = null;
-    }
-  }
-
-  async function login() {
-    setPwError('');
-    try {
-      const res = await fetch('/api/login', { method: 'POST', headers: { 'X-App-Password': pwInput } });
-      if (!res.ok) return setPwError('Senha incorreta');
-      setPassword(pwInput);
-      store.set('sm_pw', pwInput);
-      setNeedPassword(false);
-      setPwInput('');
-    } catch {
-      setPwError('Sem conexão');
+      refreshMe();
     }
   }
 
@@ -499,46 +538,30 @@ export default function Home() {
   const activeTool = toolById(mode);
   const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
 
-  // ───────────── Tela de senha ─────────────
-  if (needPassword) {
-    return (
-      <main className="min-h-[100dvh] bg-gradient-to-br from-[#062F31] via-[#0A4F52] to-[#0D7377] flex items-center justify-center p-6">
-        <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl p-7">
-          <div className="w-14 h-14 rounded-2xl bg-[#0D7377] text-white flex items-center justify-center mb-5">
-            <Svg name="lock" className="w-7 h-7" />
-          </div>
-          <h1 className="text-2xl font-bold text-gray-900">SalesMind AI</h1>
-          <p className="text-sm text-gray-500 mt-1 mb-6">Digite a senha de acesso para continuar.</p>
-          <input
-            type="password"
-            value={pwInput}
-            onChange={(e) => setPwInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && login()}
-            placeholder="Senha"
-            autoFocus
-            className="w-full border border-gray-300 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-[#0D7377]"
-          />
-          {pwError && <p className="text-sm text-red-600 mt-2">{pwError}</p>}
-          <button onClick={login} className="w-full mt-4 bg-[#0D7377] text-white font-semibold rounded-xl py-3 active:scale-[0.98] transition">
-            Entrar
-          </button>
-        </div>
-      </main>
-    );
+  // ───────────── Login ─────────────
+  if (!authChecked) {
+    return <div className="h-[100dvh] bg-gradient-to-br from-[#062F31] to-[#0D7377]" />;
   }
+  if (!user || !token) return <AuthScreen onLoggedIn={onLoggedIn} />;
 
   // ───────────── Tela principal ─────────────
   return (
     <div className="h-[100dvh] flex flex-col bg-[#F4F6F6]">
       {/* Cabeçalho */}
       <header className="shrink-0 bg-gradient-to-r from-[#073B3D] to-[#0D7377] text-white px-3 py-3 flex items-center gap-2 shadow-md z-20">
-        <button onClick={() => setDrawer(true)} className="p-2 rounded-xl hover:bg-white/10" aria-label="Conversas">
+        <button onClick={() => setDrawer(true)} className="relative p-2 rounded-xl hover:bg-white/10" aria-label="Conversas">
           <Svg name="menu" />
+          {pendingCount > 0 && <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-[#FFB020] ring-2 ring-[#073B3D]" />}
         </button>
         <div className="flex-1 min-w-0">
           <h1 className="text-lg font-bold leading-tight">SalesMind AI</h1>
           <p className="text-[11px] opacity-75 truncate">{current?.title || 'Assistente de vendas'}</p>
         </div>
+        {user.role !== 'admin' && user.chatLimit !== null && (
+          <span className="text-[11px] bg-white/15 rounded-full px-2 py-1 whitespace-nowrap" title="Uso de hoje">
+            💬 {usage.chat}/{user.chatLimit} · 🎨 {usage.image}/{user.imageLimit}
+          </span>
+        )}
         <button onClick={newChat} className="flex items-center gap-1 bg-white/15 hover:bg-white/25 rounded-xl px-3 py-2 text-sm font-medium">
           <Svg name="plus" className="w-4 h-4" /> Nova
         </button>
@@ -717,8 +740,22 @@ export default function Home() {
           <div className="w-[85%] max-w-xs bg-white h-full shadow-2xl flex flex-col">
             <div className="p-4 bg-gradient-to-r from-[#073B3D] to-[#0D7377] text-white">
               <div className="font-bold text-lg">SalesMind AI</div>
-              <div className="text-[11px] opacity-75 truncate">IA: {modelInfo || '—'}</div>
+              <div className="text-sm mt-2 font-medium truncate">{user.name}</div>
+              <div className="text-[11px] opacity-75 truncate">{user.email}{user.role === 'admin' ? ' · Administrador' : ''}</div>
+              <div className="text-[11px] opacity-60 truncate mt-1">IA: {modelInfo || '—'}</div>
             </div>
+            {user.role === 'admin' && (
+              <button
+                onClick={() => {
+                  setAdminOpen(true);
+                  setDrawer(false);
+                }}
+                className="mx-3 mt-3 flex items-center justify-between border border-[#0D7377]/30 text-[#0A5B5E] rounded-xl px-3 py-2.5 font-medium"
+              >
+                <span className="flex items-center gap-2"><Svg name="lock" className="w-4 h-4" /> Painel de acesso</span>
+                {pendingCount > 0 && <span className="bg-[#FFB020] text-gray-900 text-xs font-bold rounded-full px-2 py-0.5">{pendingCount} novo{pendingCount > 1 ? 's' : ''}</span>}
+              </button>
+            )}
             <button onClick={newChat} className="m-3 flex items-center justify-center gap-2 bg-[#0D7377] text-white rounded-xl py-2.5 font-medium">
               <Svg name="plus" className="w-4 h-4" /> Nova conversa
             </button>
@@ -742,22 +779,23 @@ export default function Home() {
                 </div>
               ))}
             </div>
-            {password && (
-              <button
-                onClick={() => {
-                  store.del('sm_pw');
-                  setPassword('');
-                  setNeedPassword(true);
-                  setDrawer(false);
-                }}
-                className="m-3 text-sm text-gray-500 border border-gray-200 rounded-xl py-2"
-              >
-                Sair
-              </button>
-            )}
+            <button onClick={() => logout()} className="m-3 text-sm text-gray-500 border border-gray-200 rounded-xl py-2">
+              Sair da conta
+            </button>
           </div>
           <button className="flex-1 bg-black/40" onClick={() => setDrawer(false)} aria-label="Fechar" />
         </div>
+      )}
+
+      {adminOpen && (
+        <AdminPanel
+          token={token}
+          onClose={() => {
+            setAdminOpen(false);
+            refreshMe();
+          }}
+          onToast={showToast}
+        />
       )}
 
       {toast && (
@@ -813,6 +851,260 @@ function MessageActions(props: {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+// ───────────────────────── Tela de login / pedir acesso ─────────────────────────
+function AuthScreen({ onLoggedIn }: { onLoggedIn: (t: string, u: SessionUser) => void }) {
+  const [tab, setTab] = useState<'login' | 'register'>('login');
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit() {
+    setError('');
+    setInfo('');
+    if (!email.trim() || !password) return setError('Preencha e-mail e senha');
+    setBusy(true);
+    try {
+      const res = await fetch(tab === 'login' ? '/api/auth/login' : '/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.token && data.user) return onLoggedIn(data.token, data.user);
+      if (data.status === 'pending') {
+        setInfo(data.message || 'Pedido enviado! Aguarde a liberação.');
+        setTab('login');
+        setPassword('');
+        return;
+      }
+      if (data.pending) return setInfo(data.error);
+      setError(data.error || 'Não deu certo. Tente de novo.');
+    } catch {
+      setError('Sem conexão. Tente de novo.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const field = 'w-full border border-gray-300 rounded-xl px-4 py-3 text-[15px] focus:outline-none focus:ring-2 focus:ring-[#0D7377] focus:border-transparent';
+  return (
+    <main className="min-h-[100dvh] bg-gradient-to-br from-[#062F31] via-[#0A4F52] to-[#0D7377] flex flex-col items-center justify-center p-5 relative overflow-hidden">
+      <div className="absolute -top-24 -right-24 w-72 h-72 rounded-full bg-white/5" />
+      <div className="absolute -bottom-32 -left-20 w-80 h-80 rounded-full bg-white/5" />
+      <div className="text-center text-white mb-6 relative">
+        <img src="/icon-192.png" alt="" className="w-16 h-16 rounded-2xl mx-auto mb-3 shadow-lg" />
+        <h1 className="text-3xl font-bold">SalesMind AI</h1>
+        <p className="text-sm opacity-80 mt-1">Seu assistente de vendas com IA</p>
+      </div>
+      <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl p-6 relative">
+        <div className="grid grid-cols-2 bg-gray-100 rounded-xl p-1 mb-5">
+          {(['login', 'register'] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => {
+                setTab(t);
+                setError('');
+              }}
+              className={`py-2 rounded-lg text-sm font-semibold transition ${tab === t ? 'bg-white shadow text-[#0A5B5E]' : 'text-gray-500'}`}
+            >
+              {t === 'login' ? 'Entrar' : 'Pedir acesso'}
+            </button>
+          ))}
+        </div>
+        <div className="space-y-3">
+          {tab === 'register' && <input className={field} placeholder="Seu nome" value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />}
+          <input className={field} type="email" inputMode="email" placeholder="E-mail" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" />
+          <input
+            className={field}
+            type="password"
+            placeholder={tab === 'register' ? 'Crie uma senha (mín. 6)' : 'Senha'}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && submit()}
+            autoComplete={tab === 'register' ? 'new-password' : 'current-password'}
+          />
+        </div>
+        {error && <p className="text-sm text-red-600 mt-3">{error}</p>}
+        {info && <p className="text-sm text-[#0A5B5E] bg-[#E6F4F4] rounded-xl px-3 py-2 mt-3">⏳ {info}</p>}
+        <button
+          onClick={submit}
+          disabled={busy}
+          className="w-full mt-4 bg-[#0D7377] text-white font-semibold rounded-xl py-3 active:scale-[0.98] transition disabled:opacity-60"
+        >
+          {busy ? 'Aguarde…' : tab === 'login' ? 'Entrar' : 'Enviar pedido de acesso'}
+        </button>
+        {tab === 'register' && <p className="text-xs text-gray-400 text-center mt-3">O acesso é liberado pelo administrador.</p>}
+      </div>
+    </main>
+  );
+}
+
+// ───────────────────────── Painel do administrador ─────────────────────────
+function AdminPanel({ token, onClose, onToast }: { token: string; onClose: () => void; onToast: (t: string) => void }) {
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editing, setEditing] = useState<string>('');
+  const [limits, setLimits] = useState({ chat: '', image: '', pw: '' });
+
+  async function call(path: string, body?: unknown) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Erro');
+    return data;
+  }
+  async function load() {
+    setLoading(true);
+    try {
+      setUsers((await call('/api/admin/users')).users || []);
+    } catch (e: any) {
+      onToast(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function update(email: string, body: Record<string, unknown>, msg: string) {
+    try {
+      await call('/api/admin/update', { email, ...body });
+      onToast(msg);
+      await load();
+    } catch (e: any) {
+      onToast(e.message);
+    }
+  }
+  async function remove(email: string) {
+    if (!confirm(`Excluir a conta ${email}?`)) return;
+    try {
+      await call('/api/admin/delete', { email });
+      onToast('Conta excluída');
+      await load();
+    } catch (e: any) {
+      onToast(e.message);
+    }
+  }
+
+  const badge = (st: string) =>
+    st === 'pending' ? 'bg-amber-100 text-amber-800' : st === 'approved' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-700';
+  const label = (st: string) => (st === 'pending' ? 'Aguardando' : st === 'approved' ? 'Liberado' : 'Bloqueado');
+
+  return (
+    <div className="fixed inset-0 z-50 bg-[#F4F6F6] flex flex-col">
+      <header className="shrink-0 bg-gradient-to-r from-[#073B3D] to-[#0D7377] text-white px-3 py-3 flex items-center gap-2">
+        <button onClick={onClose} className="p-2 rounded-xl hover:bg-white/10" aria-label="Fechar"><Svg name="close" /></button>
+        <div className="flex-1">
+          <h2 className="font-bold">Painel de acesso</h2>
+          <p className="text-[11px] opacity-75">Libere, bloqueie e defina limites diários</p>
+        </div>
+        <button onClick={load} className="p-2 rounded-xl hover:bg-white/10" aria-label="Atualizar"><Svg name="redo" /></button>
+      </header>
+      <div className="flex-1 overflow-y-auto p-3">
+        <div className="max-w-2xl mx-auto space-y-3">
+          {loading && <p className="text-center text-sm text-gray-400 mt-8">Carregando…</p>}
+          {!loading && users.length <= 1 && (
+            <div className="bg-white rounded-2xl p-5 text-center text-sm text-gray-500 border border-gray-100">
+              Ninguém pediu acesso ainda. Quem quiser usar entra no app, toca em <b>Pedir acesso</b> e aparece aqui para você liberar.
+            </div>
+          )}
+          {users.map((u) => (
+            <div key={u.email} className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-full bg-[#E6F4F4] text-[#0A5B5E] font-bold flex items-center justify-center shrink-0">
+                  {(u.name || u.email)[0].toUpperCase()}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold truncate">{u.name}</span>
+                    {u.role === 'admin' ? (
+                      <span className="text-[11px] font-semibold rounded-full px-2 py-0.5 bg-[#0D7377] text-white">Você · sem limites</span>
+                    ) : (
+                      <span className={`text-[11px] font-semibold rounded-full px-2 py-0.5 ${badge(u.status)}`}>{label(u.status)}</span>
+                    )}
+                  </div>
+                  <div className="text-xs text-gray-500 truncate">{u.email}</div>
+                  {u.role !== 'admin' && (
+                    <div className="text-xs text-gray-500 mt-1">
+                      Hoje: 💬 {u.usage.chat}/{u.chatLimit} · 🎨 {u.usage.image}/{u.imageLimit}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {u.role !== 'admin' && (
+                <>
+                  <div className="flex flex-wrap gap-2 mt-3">
+                    {u.status !== 'approved' && (
+                      <button onClick={() => update(u.email, { status: 'approved' }, 'Acesso liberado')} className="text-sm font-semibold bg-[#0D7377] text-white rounded-xl px-4 py-2">
+                        Liberar
+                      </button>
+                    )}
+                    {u.status !== 'blocked' && (
+                      <button onClick={() => update(u.email, { status: 'blocked' }, 'Acesso bloqueado')} className="text-sm font-medium border border-red-200 text-red-600 rounded-xl px-4 py-2">
+                        Bloquear
+                      </button>
+                    )}
+                    <button
+                      onClick={() => {
+                        setEditing(editing === u.email ? '' : u.email);
+                        setLimits({ chat: String(u.chatLimit ?? ''), image: String(u.imageLimit ?? ''), pw: '' });
+                      }}
+                      className="text-sm font-medium border border-gray-200 text-gray-600 rounded-xl px-4 py-2"
+                    >
+                      Limites e senha
+                    </button>
+                    <button onClick={() => remove(u.email)} className="text-sm text-gray-400 px-2 py-2" aria-label="Excluir">
+                      <Svg name="trash" className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {editing === u.email && (
+                    <div className="mt-3 bg-gray-50 rounded-xl p-3 space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="text-xs text-gray-500">
+                          Mensagens/dia
+                          <input type="number" min={0} value={limits.chat} onChange={(e) => setLimits({ ...limits, chat: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2 text-sm" />
+                        </label>
+                        <label className="text-xs text-gray-500">
+                          Imagens/dia
+                          <input type="number" min={0} value={limits.image} onChange={(e) => setLimits({ ...limits, image: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2 text-sm" />
+                        </label>
+                      </div>
+                      <label className="text-xs text-gray-500 block">
+                        Nova senha (opcional)
+                        <input type="text" value={limits.pw} onChange={(e) => setLimits({ ...limits, pw: e.target.value })} placeholder="deixe vazio para não mudar" className="mt-1 w-full border rounded-lg px-3 py-2 text-sm" />
+                      </label>
+                      <button
+                        onClick={async () => {
+                          await update(
+                            u.email,
+                            { chatLimit: Number(limits.chat), imageLimit: Number(limits.image), ...(limits.pw ? { newPassword: limits.pw } : {}) },
+                            'Salvo',
+                          );
+                          setEditing('');
+                        }}
+                        className="w-full text-sm font-semibold bg-[#0D7377] text-white rounded-xl py-2"
+                      >
+                        Salvar
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }

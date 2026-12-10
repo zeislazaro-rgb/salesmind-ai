@@ -2,7 +2,10 @@
   "name": "salesmind-ai",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
+  "keep_vars": true,
   "ai": { "binding": "AI" },
+  "kv_namespaces": [{ "binding": "USERS", "id": "f2b3891cc8bd4e11aae91ddece02fc20" }],
+  "vars": { "ADMIN_EMAIL": "zeislazaro@gmail.com" },
   "assets": {
     "directory": "./apps/web/out",
     "binding": "ASSETS",

@@ -5,16 +5,19 @@
 //   Secret NVIDIA_API_KEY  → a chave (nunca no código).
 //   Vars opcionais: NVIDIA_MODEL (texto), NVIDIA_VISION_MODEL (fotos), NVIDIA_IMAGE_MODEL (criar imagem).
 // Reserva: Workers AI (cota grátis diária), usada se a NVIDIA falhar ou se não houver chave.
-// Senha: secret APP_PASSWORD. Se existir, só quem souber a senha usa o app (protege seus créditos).
+// Acesso: login com e-mail e senha (contas no KV "USERS").
+//   O dono (ADMIN_EMAIL) não tem limites e aprova ou bloqueia visitantes no painel do app.
+//   Visitantes só entram depois de aprovados, com limite diário de mensagens e imagens.
 
 interface Env {
   AI: Ai;
   ASSETS: Fetcher;
+  USERS: KVNamespace;
+  ADMIN_EMAIL?: string;
   NVIDIA_API_KEY?: string;
   NVIDIA_MODEL?: string;
   NVIDIA_VISION_MODEL?: string;
   NVIDIA_IMAGE_MODEL?: string;
-  APP_PASSWORD?: string;
 }
 
 type Msg = { role: string; content: any };
@@ -133,11 +136,6 @@ function textStreamResponse(stream: ReadableStream<Uint8Array> | string, model: 
       'X-Model': model,
     },
   });
-}
-
-function checkPassword(request: Request, env: Env) {
-  if (!env.APP_PASSWORD) return true;
-  return request.headers.get('X-App-Password') === env.APP_PASSWORD;
 }
 
 async function handleChat(request: Request, env: Env): Promise<Response> {
@@ -285,6 +283,237 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
   }
 }
 
+
+// ───────────────────────── Contas e login ─────────────────────────
+const DEFAULT_ADMIN = 'zeislazaro@gmail.com';
+const DEFAULT_CHAT_LIMIT = 30; // mensagens por dia para visitantes
+const DEFAULT_IMAGE_LIMIT = 5; // imagens por dia para visitantes
+const SESSION_DAYS = 30;
+
+interface User {
+  email: string;
+  name: string;
+  salt: string;
+  hash: string;
+  role: 'admin' | 'user';
+  status: 'pending' | 'approved' | 'blocked';
+  chatLimit: number;
+  imageLimit: number;
+  createdAt: string;
+  lastLogin?: string;
+}
+
+const adminEmail = (env: Env) => (env.ADMIN_EMAIL || DEFAULT_ADMIN).toLowerCase();
+const normEmail = (e: unknown) => String(e || '').trim().toLowerCase();
+const validEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && e.length <= 120;
+const toHex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const randomHex = (n: number) => toHex(crypto.getRandomValues(new Uint8Array(n)));
+
+async function hashPassword(password: string, saltHex: string) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const salt = new Uint8Array(saltHex.match(/../g)!.map((h) => parseInt(h, 16)));
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 100000 }, key, 256);
+  return toHex(bits);
+}
+
+function safeEqual(a: string, b: string) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+const getUser = async (env: Env, email: string) => (await env.USERS.get<User>(`user:${email}`, 'json')) || null;
+const putUser = (env: Env, u: User) => env.USERS.put(`user:${u.email}`, JSON.stringify(u));
+
+function today() {
+  // Dia no horário de Brasília (UTC-3), para o limite virar à meia-noite daqui.
+  return new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10);
+}
+async function getUsage(env: Env, email: string) {
+  return (await env.USERS.get<{ chat: number; image: number }>(`use:${email}:${today()}`, 'json')) || { chat: 0, image: 0 };
+}
+async function addUsage(env: Env, email: string, kind: 'chat' | 'image') {
+  const u = await getUsage(env, email);
+  u[kind]++;
+  await env.USERS.put(`use:${email}:${today()}`, JSON.stringify(u), { expirationTtl: 3 * 86400 });
+}
+
+function publicUser(u: User, env: Env) {
+  const admin = u.role === 'admin' || u.email === adminEmail(env);
+  return {
+    email: u.email,
+    name: u.name,
+    role: admin ? 'admin' : 'user',
+    status: u.status,
+    chatLimit: admin ? null : u.chatLimit,
+    imageLimit: admin ? null : u.imageLimit,
+    createdAt: u.createdAt,
+    lastLogin: u.lastLogin,
+  };
+}
+
+async function createSession(env: Env, email: string) {
+  const token = randomHex(32);
+  await env.USERS.put(`sess:${token}`, email, { expirationTtl: SESSION_DAYS * 86400 });
+  return token;
+}
+
+async function currentUser(request: Request, env: Env): Promise<User | null> {
+  const auth = request.headers.get('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!/^[a-f0-9]{64}$/.test(token)) return null;
+  const email = await env.USERS.get(`sess:${token}`);
+  if (!email) return null;
+  const u = await getUser(env, email);
+  if (!u || u.status !== 'approved') return null;
+  return u;
+}
+const isAdmin = (u: User, env: Env) => u.role === 'admin' || u.email === adminEmail(env);
+
+async function readJson(request: Request): Promise<any> {
+  try {
+    return await request.json();
+  } catch {
+    return {};
+  }
+}
+
+async function handleRegister(request: Request, env: Env) {
+  const b = await readJson(request);
+  const email = normEmail(b.email);
+  const name = String(b.name || '').trim().slice(0, 60);
+  const password = String(b.password || '');
+  if (!validEmail(email)) return json({ error: 'E-mail inválido' }, 400);
+  if (password.length < 6) return json({ error: 'A senha precisa ter pelo menos 6 caracteres' }, 400);
+  if (await getUser(env, email)) return json({ error: 'Esse e-mail já tem cadastro. Use Entrar.' }, 409);
+
+  const owner = email === adminEmail(env);
+  const salt = randomHex(16);
+  const user: User = {
+    email,
+    name: name || email.split('@')[0],
+    salt,
+    hash: await hashPassword(password, salt),
+    role: owner ? 'admin' : 'user',
+    status: owner ? 'approved' : 'pending',
+    chatLimit: DEFAULT_CHAT_LIMIT,
+    imageLimit: DEFAULT_IMAGE_LIMIT,
+    createdAt: new Date().toISOString(),
+  };
+  await putUser(env, user);
+  if (!owner) return json({ status: 'pending', message: 'Pedido enviado! Aguarde a liberação do administrador.' });
+  user.lastLogin = new Date().toISOString();
+  await putUser(env, user);
+  return json({ token: await createSession(env, email), user: publicUser(user, env) });
+}
+
+async function handleLogin(request: Request, env: Env) {
+  const b = await readJson(request);
+  const email = normEmail(b.email);
+  const password = String(b.password || '');
+  const failKey = `fail:${email}`;
+  const fails = Number((await env.USERS.get(failKey)) || 0);
+  if (fails >= 10) return json({ error: 'Muitas tentativas. Espere 15 minutos e tente de novo.' }, 429);
+
+  const u = email ? await getUser(env, email) : null;
+  const ok = u ? safeEqual(await hashPassword(password, u.salt), u.hash) : false;
+  if (!u || !ok) {
+    await env.USERS.put(failKey, String(fails + 1), { expirationTtl: 900 });
+    return json({ error: 'E-mail ou senha incorretos' }, 401);
+  }
+  if (u.status === 'pending') return json({ error: 'Seu acesso ainda não foi liberado. Aguarde a aprovação.', pending: true }, 403);
+  if (u.status === 'blocked') return json({ error: 'Seu acesso foi bloqueado.' }, 403);
+  await env.USERS.delete(failKey);
+  u.lastLogin = new Date().toISOString();
+  await putUser(env, u);
+  return json({ token: await createSession(env, email), user: publicUser(u, env) });
+}
+
+async function handleLogout(request: Request, env: Env) {
+  const auth = request.headers.get('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (/^[a-f0-9]{64}$/.test(token)) await env.USERS.delete(`sess:${token}`);
+  return json({ ok: true });
+}
+
+async function handleMe(user: User, env: Env) {
+  const usage = await getUsage(env, user.email);
+  let pending = 0;
+  if (isAdmin(user, env)) {
+    const list = await listUsers(env);
+    pending = list.filter((u) => u.status === 'pending').length;
+  }
+  return json({ user: publicUser(user, env), usage, pending });
+}
+
+async function listUsers(env: Env): Promise<User[]> {
+  const out: User[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.USERS.list({ prefix: 'user:', cursor });
+    const users = await Promise.all(page.keys.map((k) => env.USERS.get<User>(k.name, 'json')));
+    out.push(...(users.filter(Boolean) as User[]));
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return out;
+}
+
+async function handleAdmin(path: string, request: Request, env: Env) {
+  if (path === '/api/admin/users') {
+    const users = await listUsers(env);
+    const t = today();
+    const withUsage = await Promise.all(
+      users.map(async (u) => ({
+        ...publicUser(u, env),
+        usage: (await env.USERS.get(`use:${u.email}:${t}`, 'json')) || { chat: 0, image: 0 },
+      })),
+    );
+    const order = { pending: 0, approved: 1, blocked: 2 } as const;
+    withUsage.sort((a, b) => order[a.status] - order[b.status] || a.email.localeCompare(b.email));
+    return json({ users: withUsage });
+  }
+
+  const b = await readJson(request);
+  const email = normEmail(b.email);
+  const u = await getUser(env, email);
+  if (!u) return json({ error: 'Usuário não encontrado' }, 404);
+  if (email === adminEmail(env)) return json({ error: 'A conta do administrador não pode ser alterada aqui' }, 400);
+
+  if (path === '/api/admin/delete') {
+    await env.USERS.delete(`user:${email}`);
+    return json({ ok: true });
+  }
+  if (path === '/api/admin/update') {
+    if (['pending', 'approved', 'blocked'].includes(b.status)) u.status = b.status;
+    if (b.chatLimit !== undefined) u.chatLimit = Math.max(0, Math.min(10000, Math.floor(Number(b.chatLimit) || 0)));
+    if (b.imageLimit !== undefined) u.imageLimit = Math.max(0, Math.min(10000, Math.floor(Number(b.imageLimit) || 0)));
+    if (b.newPassword) {
+      const pw = String(b.newPassword);
+      if (pw.length < 6) return json({ error: 'A senha precisa ter pelo menos 6 caracteres' }, 400);
+      u.salt = randomHex(16);
+      u.hash = await hashPassword(pw, u.salt);
+    }
+    await putUser(env, u);
+    return json({ ok: true, user: publicUser(u, env) });
+  }
+  return json({ error: 'Rota não encontrada' }, 404);
+}
+
+async function checkLimit(user: User, env: Env, kind: 'chat' | 'image') {
+  if (isAdmin(user, env)) return null;
+  const usage = await getUsage(env, user.email);
+  const limit = kind === 'chat' ? user.chatLimit : user.imageLimit;
+  if (usage[kind] >= limit) {
+    return json(
+      { error: kind === 'chat' ? `Você atingiu o limite de ${limit} mensagens de hoje. Volta amanhã!` : `Você atingiu o limite de ${limit} imagens de hoje. Volta amanhã!`, limit: true },
+      429,
+    );
+  }
+  await addUsage(env, user.email, kind);
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -296,17 +525,25 @@ export default {
         service: 'salesmind-api',
         nvidia: Boolean(env.NVIDIA_API_KEY),
         textModel: env.NVIDIA_API_KEY ? `nvidia:${env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL}` : CF_TEXT_MODEL,
-        passwordRequired: Boolean(env.APP_PASSWORD),
         timestamp: new Date().toISOString(),
       });
     }
 
     if (path.startsWith('/api/')) {
-      if (!checkPassword(request, env)) return json({ error: 'Senha incorreta', needPassword: true }, 401);
-      if (path === '/api/login') return json({ ok: true });
       if (request.method !== 'POST') return json({ error: 'Use POST' }, 405);
-      if (path === '/api/chat') return handleChat(request, env);
-      if (path === '/api/image') return handleImage(request, env);
+      if (path === '/api/auth/register') return handleRegister(request, env);
+      if (path === '/api/auth/login') return handleLogin(request, env);
+      if (path === '/api/auth/logout') return handleLogout(request, env);
+
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: 'Faça login para continuar', needLogin: true }, 401);
+      if (path === '/api/auth/me') return handleMe(user, env);
+      if (path.startsWith('/api/admin/')) {
+        if (!isAdmin(user, env)) return json({ error: 'Só o administrador pode fazer isso' }, 403);
+        return handleAdmin(path, request, env);
+      }
+      if (path === '/api/chat') return (await checkLimit(user, env, 'chat')) || handleChat(request, env);
+      if (path === '/api/image') return (await checkLimit(user, env, 'image')) || handleImage(request, env);
       return json({ error: 'Rota não encontrada' }, 404);
     }
 
