@@ -13,6 +13,7 @@ interface Message {
   kind?: 'text' | 'image';
   error?: boolean;
   mode?: string;
+  note?: string;
 }
 interface Conversation {
   id: string;
@@ -172,12 +173,23 @@ async function resizeImage(file: File, max = 1024): Promise<string> {
     i.onerror = reject;
     i.src = dataUrl;
   });
-  const scale = Math.min(1, max / Math.max(img.width, img.height));
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(img.width * scale);
-  canvas.height = Math.round(img.height * scale);
-  canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', 0.85);
+  // A NVIDIA só aceita foto embutida até ~180 KB: reduz tamanho/qualidade até caber.
+  let out = '';
+  for (const size of [max, 896, 768, 640, 512, 384]) {
+    for (const q of [0.85, 0.72, 0.6]) {
+      const scale = Math.min(1, size / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      out = canvas.toDataURL('image/jpeg', q);
+      if (out.length < 170_000) return out;
+    }
+  }
+  return out;
 }
 
 // ───────────────────────── Ícones ─────────────────────────
@@ -222,6 +234,8 @@ export default function Home() {
   const [pendingCount, setPendingCount] = useState(0);
   const [authChecked, setAuthChecked] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [smart, setSmart] = useState(false);
   const [modelInfo, setModelInfo] = useState('');
   const [listening, setListening] = useState(false);
   const [toast, setToast] = useState('');
@@ -379,6 +393,12 @@ export default function Home() {
     rec.start();
   }
 
+  // O administrador vê o detalhe técnico do erro, para a gente conseguir corrigir.
+  function errorText(data: any, fallback: string) {
+    const base = data?.error || fallback;
+    return user?.role === 'admin' && data?.details ? `${base}\n\n\`${String(data.details).slice(0, 400)}\`` : base;
+  }
+
   async function apiFetch(path: string, body: unknown, signal?: AbortSignal) {
     const res = await fetch(path, {
       method: 'POST',
@@ -400,7 +420,8 @@ export default function Home() {
     let text = (opts?.text ?? input).trim();
     let image = pendingImage;
     let usedMode = mode;
-    if (!opts?.regenerate && !image && (!usedMode || usedMode === 'imagem') && isImageRequest(text)) usedMode = 'imagem';
+    // "gera uma imagem de..." vira criação de imagem; com foto anexada, vira edição a partir da foto.
+    if (!opts?.regenerate && ['', 'imagem', 'foto'].includes(usedMode) && isImageRequest(text)) usedMode = 'imagem';
 
     if (opts?.regenerate) {
       // Refazer: apaga a última resposta e reenvia a última pergunta.
@@ -442,10 +463,10 @@ export default function Home() {
 
     try {
       if (isImageJob) {
-        const res = await apiFetch('/api/image', { prompt: text, formato: imageFormat }, controller.signal);
+        const res = await apiFetch('/api/image', { prompt: text, formato: imageFormat, image: image || undefined }, controller.signal);
         const data = await res.json();
-        if (!res.ok || !data.image) throw new Error(data.error || 'Não consegui criar a imagem');
-        patch({ image: data.image, content: text });
+        if (!res.ok || !data.image) throw new Error(errorText(data, 'Não consegui criar a imagem'));
+        patch({ image: data.image, content: text, note: data.note === 'recriada' ? 'Recriada a partir da sua foto' : undefined });
       } else {
         const res = await apiFetch(
           '/api/chat',
@@ -453,6 +474,7 @@ export default function Home() {
             message: text,
             mode: usedMode || undefined,
             image: image || undefined,
+            smart: smart || undefined,
             history: history
               .filter((m) => m.kind !== 'image' && !m.error && m.content)
               .slice(-12)
@@ -463,7 +485,7 @@ export default function Home() {
         const type = res.headers.get('content-type') || '';
         if (!res.ok || type.includes('application/json')) {
           const data = await res.json().catch(() => ({}));
-          throw new Error(data.error || 'Erro ao responder');
+          throw new Error(errorText(data, 'Erro ao responder'));
         }
         const model = res.headers.get('x-model');
         if (model) setModelInfo(model);
@@ -618,6 +640,7 @@ export default function Home() {
                         m.image ? (
                           <div>
                             <img src={m.image} alt={m.content} className="rounded-xl w-full" />
+                            {m.note && <p className="text-xs text-gray-400 mt-2">{m.note}</p>}
                             <div className="flex gap-2 mt-3">
                               <a href={m.image} download={`${fileBase(m.content)}.jpg`} className="flex items-center gap-1.5 text-sm font-medium bg-[#0D7377] text-white rounded-xl px-3 py-2">
                                 <Svg name="download" className="w-4 h-4" /> Baixar imagem
@@ -670,8 +693,16 @@ export default function Home() {
       {/* Área de digitação */}
       <footer className="shrink-0 bg-white border-t border-gray-200 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] z-10">
         <div className="max-w-3xl mx-auto">
-          {(activeTool || pendingImage) && (
+          {(activeTool || pendingImage || smart) && (
             <div className="flex items-center gap-2 mb-2 flex-wrap">
+              {smart && (
+                <span className="inline-flex items-center gap-1.5 bg-violet-100 text-violet-800 text-xs font-semibold rounded-full pl-3 pr-1 py-1">
+                  🧠 Pensar mais
+                  <button onClick={() => setSmart(false)} className="p-1 rounded-full hover:bg-black/5" aria-label="Desligar pensar mais">
+                    <Svg name="close" className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              )}
               {activeTool && (
                 <span className="inline-flex items-center gap-1.5 bg-[#E6F4F4] text-[#0A5B5E] text-xs font-semibold rounded-full pl-3 pr-1 py-1">
                   {activeTool.icon} {activeTool.title}
@@ -701,8 +732,18 @@ export default function Home() {
             </div>
           )}
           <div className="flex items-end gap-2">
-            <button onClick={() => fileRef.current?.click()} className="p-3 rounded-full text-gray-500 hover:bg-gray-100 shrink-0" aria-label="Enviar foto">
+            <button onClick={() => fileRef.current?.click()} className="p-2.5 rounded-full text-gray-500 hover:bg-gray-100 shrink-0" aria-label="Enviar foto">
               <Svg name="camera" />
+            </button>
+            <button
+              onClick={() => {
+                setSmart((v) => !v);
+                showToast(smart ? 'Modo normal' : 'Pensar mais: respostas mais caprichadas (mais lentas)');
+              }}
+              className={`p-2.5 rounded-full shrink-0 text-lg leading-none ${smart ? 'bg-violet-100' : 'grayscale opacity-60 hover:bg-gray-100'}`}
+              aria-label="Pensar mais"
+            >
+              🧠
             </button>
             <textarea
               ref={inputRef}
@@ -715,7 +756,7 @@ export default function Home() {
                   send();
                 }
               }}
-              placeholder={mode === 'imagem' ? 'Descreva a imagem…' : pendingImage ? 'O que quer saber da foto?' : 'Digite sua mensagem…'}
+              placeholder={mode === 'imagem' ? (pendingImage ? 'O que fazer com a foto? Ex.: em cima de um dragão' : 'Descreva a imagem…') : pendingImage ? 'Pergunte ou peça uma imagem nova…' : 'Digite sua mensagem…'}
               className="flex-1 resize-none border border-gray-300 rounded-3xl px-4 py-3 text-[15px] leading-snug focus:outline-none focus:border-[#0D7377] focus:ring-1 focus:ring-[#0D7377] max-h-[180px]"
             />
             {canDictate && !input.trim() && !loading ? (
@@ -763,6 +804,17 @@ export default function Home() {
                 {pendingCount > 0 && <span className="bg-[#FFB020] text-gray-900 text-xs font-bold rounded-full px-2 py-0.5">{pendingCount} novo{pendingCount > 1 ? 's' : ''}</span>}
               </button>
             )}
+            {user.role === 'admin' && (
+              <button
+                onClick={() => {
+                  setDiagOpen(true);
+                  setDrawer(false);
+                }}
+                className="mx-3 mt-2 flex items-center gap-2 border border-gray-200 text-gray-600 rounded-xl px-3 py-2.5 text-sm font-medium"
+              >
+                🩺 Testar as IAs
+              </button>
+            )}
             <button onClick={newChat} className="m-3 flex items-center justify-center gap-2 bg-[#0D7377] text-white rounded-xl py-2.5 font-medium">
               <Svg name="plus" className="w-4 h-4" /> Nova conversa
             </button>
@@ -793,6 +845,8 @@ export default function Home() {
           <button className="flex-1 bg-black/40" onClick={() => setDrawer(false)} aria-label="Fechar" />
         </div>
       )}
+
+      {diagOpen && <DiagPanel token={token} onClose={() => setDiagOpen(false)} />}
 
       {adminOpen && (
         <AdminPanel
@@ -1110,6 +1164,45 @@ function AdminPanel({ token, onClose, onToast }: { token: string; onClose: () =>
               )}
             </div>
           ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ───────────────────────── Teste das IAs (admin) ─────────────────────────
+function DiagPanel({ token, onClose }: { token: string; onClose: () => void }) {
+  const [results, setResults] = useState<{ item: string; ok: boolean; detail: string; ms: number }[] | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    fetch('/api/admin/diag', { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => r.json())
+      .then((d) => (d.results ? setResults(d.results) : setError(d.error || 'Erro')))
+      .catch(() => setError('Sem conexão'));
+  }, []);
+  return (
+    <div className="fixed inset-0 z-50 bg-[#F4F6F6] flex flex-col">
+      <header className="shrink-0 bg-gradient-to-r from-[#073B3D] to-[#0D7377] text-white px-3 py-3 flex items-center gap-2">
+        <button onClick={onClose} className="p-2 rounded-xl hover:bg-white/10" aria-label="Fechar"><Svg name="close" /></button>
+        <div>
+          <h2 className="font-bold">Teste das IAs</h2>
+          <p className="text-[11px] opacity-75">Mostra quais modelos da NVIDIA estão respondendo</p>
+        </div>
+      </header>
+      <div className="flex-1 overflow-y-auto p-3">
+        <div className="max-w-2xl mx-auto space-y-2">
+          {!results && !error && <p className="text-center text-sm text-gray-400 mt-8">Testando… pode levar até 1 minuto</p>}
+          {error && <p className="text-center text-sm text-red-600 mt-8">{error}</p>}
+          {results?.map((r) => (
+            <div key={r.item} className={`bg-white rounded-xl p-3 border ${r.ok ? 'border-green-200' : 'border-red-200'}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium break-all">{r.ok ? '✅' : '❌'} {r.item}</span>
+                <span className="text-[11px] text-gray-400 shrink-0">{(r.ms / 1000).toFixed(1)}s</span>
+              </div>
+              {!r.ok && <p className="text-[11px] text-gray-500 mt-1 break-all">{r.detail}</p>}
+            </div>
+          ))}
+          {results && <p className="text-xs text-gray-400 text-center pt-2">Tire um print desta tela e mande para o Claude se algo estiver ❌.</p>}
         </div>
       </div>
     </div>

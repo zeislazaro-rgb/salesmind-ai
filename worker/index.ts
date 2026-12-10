@@ -27,8 +27,18 @@ const CF_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 const NVIDIA_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const NVIDIA_GENAI_URL = 'https://ai.api.nvidia.com/v1/genai/';
 const DEFAULT_TEXT_MODEL = 'deepseek-ai/deepseek-v4.1-flash';
-const DEFAULT_VISION_MODEL = 'nvidia/nemotron-nano-12b-v2-vl';
-const DEFAULT_IMAGE_MODEL = 'black-forest-labs/flux.1-schnell';
+const SMART_TEXT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b'; // "Pensar mais"
+// Modelos testados em ordem: se um falhar, tenta o próximo.
+const VISION_MODELS = [
+  'nvidia/nemotron-nano-12b-v2-vl',
+  'meta/llama-4-maverick-17b-128e-instruct',
+  'meta/llama-3.2-90b-vision-instruct',
+  'microsoft/phi-4-multimodal-instruct',
+  'nvidia/llama-3.1-nemotron-nano-vl-8b-v1',
+];
+const CF_VISION_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
+const IMAGE_MODELS = ['black-forest-labs/flux.1-dev', 'black-forest-labs/flux.1-schnell'];
+const EDIT_MODELS = ['qwen/qwen-image-edit', 'black-forest-labs/flux.1-kontext-dev'];
 
 const BASE_PROMPT = `Você é o SalesMind AI, um assistente de vendas especialista, criado para corretores de imóveis e vendedores brasileiros.
 Regras:
@@ -144,6 +154,7 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     message?: string;
     mode?: string;
     image?: string;
+    smart?: boolean;
     history?: { role?: string; content?: string }[];
   };
   try {
@@ -175,25 +186,34 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
 
   const messages: Msg[] = [{ role: 'system', content: system }, ...history, { role: 'user', content: userContent }];
 
-  if (env.NVIDIA_API_KEY) {
-    const model = image ? env.NVIDIA_VISION_MODEL || DEFAULT_VISION_MODEL : env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL;
+  // Foto: modelos de visão (sem streaming), um atrás do outro até um responder.
+  if (image) {
     try {
-      const res = await fetch(NVIDIA_CHAT_URL, {
-        method: 'POST',
-        headers: nvidiaHeaders(env, true),
-        body: JSON.stringify({ model, messages, max_tokens: 3000, temperature: 0.7, stream: true }),
-        signal: AbortSignal.timeout(90000),
-      });
-      if (res.ok && res.body) return textStreamResponse(sseToText(res.body), `nvidia:${model}`);
-      console.error('NVIDIA chat falhou:', res.status, (await res.text()).slice(0, 300));
-    } catch (e) {
-      console.error('NVIDIA chat erro:', e);
+      const r = await visionChat(env, messages);
+      return textStreamResponse(r.text, r.model);
+    } catch (e: any) {
+      return json({ error: 'Não consegui analisar a foto agora. Tente de novo em instantes.', details: String(e?.message || e) }, 502);
     }
-    if (image) {
-      return json({ error: 'Não consegui analisar a foto agora (a IA de imagens da NVIDIA não respondeu). Tente de novo em instantes.' }, 502);
+  }
+
+  if (env.NVIDIA_API_KEY) {
+    const models = body.smart
+      ? [SMART_TEXT_MODEL, env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL]
+      : [env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL];
+    for (const model of models) {
+      try {
+        const res = await fetch(NVIDIA_CHAT_URL, {
+          method: 'POST',
+          headers: nvidiaHeaders(env, true),
+          body: JSON.stringify({ model, messages, max_tokens: 4000, temperature: 0.7, stream: true }),
+          signal: AbortSignal.timeout(120000),
+        });
+        if (res.ok && res.body) return textStreamResponse(sseToText(res.body), `nvidia:${model}`);
+        console.error('NVIDIA chat falhou:', model, res.status, (await res.text()).slice(0, 300));
+      } catch (e) {
+        console.error('NVIDIA chat erro:', model, e);
+      }
     }
-  } else if (image) {
-    return json({ error: 'Para analisar fotos, configure a chave NVIDIA_API_KEY na Cloudflare.' }, 400);
   }
 
   try {
@@ -205,12 +225,13 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
 }
 
 // FLUX entende melhor prompts em inglês: a IA de texto traduz e detalha o pedido antes.
-async function buildImagePrompt(env: Env, prompt: string) {
+async function buildImagePrompt(env: Env, prompt: string, edit = false) {
   const instr = [
     {
       role: 'system',
-      content:
-        'You write prompts for an image generation model. Translate the user request to English and expand it into one vivid, detailed prompt (subject, setting, lighting, camera, style). Photorealistic by default unless the user asks for another style. Never add text/letters to the image unless asked. Reply with the prompt only, max 120 words.',
+      content: edit
+        ? 'You write instructions for an image EDITING model that receives a reference image. Translate the user request to English as a short, clear edit instruction that keeps the subject identical (same face, clothes, style) and describes the change/new scene. Reply with the instruction only, max 60 words.'
+        : 'You write prompts for an image generation model. Translate the user request to English and expand it into one vivid, detailed prompt (subject, setting, lighting, camera, style). Keep every element the user asked for, prominently. Photorealistic by default unless the user asks for another style. Never add text/letters to the image unless asked. Reply with the prompt only, max 120 words.',
     },
     { role: 'user', content: prompt },
   ];
@@ -228,62 +249,179 @@ const SIZES: Record<string, [number, number]> = {
   horizontal: [1344, 768],
 };
 
-async function handleImage(request: Request, env: Env): Promise<Response> {
-  let body: { prompt?: string; formato?: string };
-  try {
-    body = await request.json();
-  } catch {
-    return json({ error: 'JSON inválido' }, 400);
+type ImgResult = { image: string; model: string };
+class Filtered extends Error {}
+
+async function callGenAI(env: Env, model: string, payload: Record<string, unknown>): Promise<ImgResult> {
+  const res = await fetch(NVIDIA_GENAI_URL + model, {
+    method: 'POST',
+    headers: nvidiaHeaders(env),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(90000),
+  });
+  if (!res.ok) throw new Error(`${model} ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  const data: any = await res.json();
+  const art = data?.artifacts?.[0];
+  if (art?.finishReason === 'CONTENT_FILTERED') throw new Filtered('filtro');
+  const b64 = art?.base64 || data?.image || data?.data?.[0]?.b64_json;
+  if (!b64) throw new Error(`${model}: sem imagem na resposta`);
+  return { image: b64.startsWith('data:') ? b64 : `data:image/jpeg;base64,${b64}`, model: `nvidia:${model}` };
+}
+
+function genPayload(model: string, prompt: string, w: number, h: number) {
+  if (model.includes('schnell')) return { prompt, width: w, height: h, steps: 4, seed: 0 };
+  if (model.includes('flux.1-dev')) return { prompt, width: w, height: h, steps: 30, cfg_scale: 3.5, mode: 'base', seed: 0 };
+  return { prompt, width: w, height: h, seed: 0 };
+}
+
+async function generateImage(env: Env, prompt: string, w: number, h: number, errors: string[]): Promise<ImgResult | null> {
+  if (env.NVIDIA_API_KEY) {
+    const models = [env.NVIDIA_IMAGE_MODEL, ...IMAGE_MODELS].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
+    const sizes: [number, number][] = w === 1024 && h === 1024 ? [[1024, 1024]] : [[w, h], [1024, 1024]];
+    for (const model of models) {
+      for (const [sw, sh] of sizes) {
+        try {
+          return await callGenAI(env, model, genPayload(model, prompt, sw, sh));
+        } catch (e: any) {
+          if (e instanceof Filtered) throw e;
+          errors.push(String(e?.message || e));
+        }
+      }
+    }
   }
-  const prompt = (body.prompt || '').toString().trim();
+  try {
+    const out: any = await env.AI.run(CF_IMAGE_MODEL as any, { prompt, steps: 8 } as any);
+    if (out?.image) return { image: `data:image/jpeg;base64,${out.image}`, model: CF_IMAGE_MODEL };
+    errors.push('Workers AI sem imagem');
+  } catch (e: any) {
+    errors.push(`Workers AI: ${String(e?.message || e)}`);
+  }
+  return null;
+}
+
+// Editar a partir de uma foto ("coloca esse personagem em cima de um dragão").
+async function editImage(env: Env, prompt: string, image: string, errors: string[]): Promise<ImgResult | null> {
+  if (!env.NVIDIA_API_KEY) return null;
+  for (const model of EDIT_MODELS) {
+    const payload: Record<string, unknown> = model.includes('kontext')
+      ? { prompt, image, aspect_ratio: 'match_input_image', steps: 30, cfg_scale: 3.5, seed: 0 }
+      : { prompt, image, seed: 0 };
+    try {
+      return await callGenAI(env, model, payload);
+    } catch (e: any) {
+      if (e instanceof Filtered) throw e;
+      errors.push(String(e?.message || e));
+    }
+  }
+  return null;
+}
+
+// Se a edição direta não funcionar: a IA de visão descreve o personagem/objeto da foto
+// e o gerador cria a cena nova com essa descrição.
+async function describeForImage(env: Env, image: string) {
+  const messages: Msg[] = [
+    {
+      role: 'user',
+      content: [
+        { type: 'image_url', image_url: { url: image } },
+        {
+          type: 'text',
+          text: 'Describe the main subject of this image in precise visual detail for an image generator so it can be redrawn identically: species/person, age, hair, face, clothes with colors, accessories, art style (3D render, cartoon, photo...). One paragraph, max 90 words, English, no intro.',
+        },
+      ],
+    },
+  ];
+  return (await visionChat(env, messages, 400)).text;
+}
+
+async function handleImage(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  const prompt = String(body.prompt || '').trim();
+  const image = typeof body.image === 'string' && body.image.startsWith('data:image/') ? body.image : '';
   if (!prompt) return json({ error: 'Descreva a imagem que você quer' }, 400);
   if (prompt.length > 2000) return json({ error: 'Descrição muito longa' }, 413);
 
-  const englishPrompt = await buildImagePrompt(env, prompt);
-  const [width, height] = SIZES[body.formato || ''] || SIZES.quadrado;
-  let nvidiaError = '';
-
-  if (env.NVIDIA_API_KEY) {
-    const model = env.NVIDIA_IMAGE_MODEL || DEFAULT_IMAGE_MODEL;
-    // Tenta no tamanho pedido; se o modelo só aceitar 1024x1024, tenta de novo quadrado.
-    const attempts: [number, number][] = width === 1024 && height === 1024 ? [[1024, 1024]] : [[width, height], [1024, 1024]];
-    for (const [w, h] of attempts) {
-      try {
-        const res = await fetch(NVIDIA_GENAI_URL + model, {
-          method: 'POST',
-          headers: nvidiaHeaders(env),
-          body: JSON.stringify({ prompt: englishPrompt, width: w, height: h, steps: 4, seed: 0 }),
-          signal: AbortSignal.timeout(60000),
-        });
-        if (!res.ok) {
-          nvidiaError = `NVIDIA ${res.status}: ${(await res.text()).slice(0, 200)}`;
-          continue;
-        }
-        const data: any = await res.json();
-        const art = data?.artifacts?.[0];
-        if (art?.finishReason === 'CONTENT_FILTERED') {
-          return json({ error: 'A NVIDIA bloqueou essa imagem pelo filtro de conteúdo. Tente descrever de outro jeito.' }, 422);
-        }
-        if (art?.base64) {
-          return json({ image: `data:image/jpeg;base64,${art.base64}`, model: `nvidia:${model}`, prompt: englishPrompt });
-        }
-        nvidiaError = 'NVIDIA não devolveu imagem';
-      } catch (e: any) {
-        nvidiaError = String(e?.message || e);
-      }
-    }
-    console.error('Imagem NVIDIA falhou:', nvidiaError);
-  }
-
+  const [w, h] = SIZES[body.formato || ''] || SIZES.quadrado;
+  const errors: string[] = [];
   try {
-    const out: any = await env.AI.run(CF_IMAGE_MODEL as any, { prompt: englishPrompt, steps: 4 } as any);
-    if (out?.image) return json({ image: `data:image/jpeg;base64,${out.image}`, model: CF_IMAGE_MODEL, prompt: englishPrompt });
-    throw new Error('Workers AI não devolveu imagem');
-  } catch (err: any) {
-    return json({ error: 'Não consegui criar a imagem agora', details: nvidiaError || String(err?.message || err) }, 500);
+    if (image) {
+      const englishEdit = await buildImagePrompt(env, prompt, true);
+      const edited = await editImage(env, englishEdit, image, errors);
+      if (edited) return json({ ...edited, prompt: englishEdit });
+      try {
+        const desc = await describeForImage(env, image);
+        const scene = await buildImagePrompt(env, `${prompt}\n\nSubject to keep exactly the same: ${desc}`);
+        const r = await generateImage(env, scene, w, h, errors);
+        if (r) return json({ ...r, prompt: scene, note: 'recriada' });
+      } catch (e: any) {
+        errors.push(`descrição: ${String(e?.message || e)}`);
+      }
+    } else {
+      const englishPrompt = await buildImagePrompt(env, prompt);
+      const r = await generateImage(env, englishPrompt, w, h, errors);
+      if (r) return json({ ...r, prompt: englishPrompt });
+    }
+  } catch (e) {
+    if (e instanceof Filtered) {
+      return json({ error: 'A NVIDIA bloqueou essa imagem pelo filtro de conteúdo. Tente descrever de outro jeito.' }, 422);
+    }
+    errors.push(String((e as any)?.message || e));
   }
+  console.error('Imagem falhou:', errors.join(' | '));
+  return json({ error: 'Não consegui criar a imagem agora. Tente de novo.', details: errors.slice(-4).join(' | ') }, 500);
 }
 
+async function visionChat(env: Env, messages: Msg[], maxTokens = 2000): Promise<{ text: string; model: string }> {
+  const errors: string[] = [];
+  if (env.NVIDIA_API_KEY) {
+    const models = [env.NVIDIA_VISION_MODEL, ...VISION_MODELS].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
+    for (const model of models) {
+      try {
+        return { text: await nvidiaChat(env, model, messages, maxTokens, 0.5), model: `nvidia:${model}` };
+      } catch (e: any) {
+        errors.push(String(e?.message || e).slice(0, 160));
+      }
+    }
+  }
+  try {
+    const out = await env.AI.run(CF_VISION_MODEL as any, { messages, max_tokens: maxTokens } as any);
+    const text = cleanText(extractText(out));
+    if (text) return { text, model: CF_VISION_MODEL };
+    errors.push('Workers AI visão: vazio');
+  } catch (e: any) {
+    errors.push(`Workers AI visão: ${String(e?.message || e).slice(0, 160)}`);
+  }
+  throw new Error(errors.slice(-3).join(' | '));
+}
+
+// Painel do admin: testa cada IA com um pedido mínimo e mostra o que funcionou.
+async function handleDiag(env: Env) {
+  const results: { item: string; ok: boolean; detail: string; ms: number }[] = [];
+  const run = async (item: string, fn: () => Promise<string>) => {
+    const t = Date.now();
+    try {
+      results.push({ item, ok: true, detail: (await fn()).slice(0, 80), ms: Date.now() - t });
+    } catch (e: any) {
+      results.push({ item, ok: false, detail: String(e?.message || e).slice(0, 220), ms: Date.now() - t });
+    }
+  };
+  const tiny =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFTEMLQkAqU4/wcNH9nYAAAAASUVORK5CYII=';
+  const ping: Msg[] = [{ role: 'user', content: 'Responda só: ok' }];
+  if (!env.NVIDIA_API_KEY) results.push({ item: 'Chave NVIDIA', ok: false, detail: 'NVIDIA_API_KEY não configurada', ms: 0 });
+  else {
+    await run(`Texto: ${env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL}`, () => nvidiaChat(env, env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, ping, 20));
+    await run(`Pensar mais: ${SMART_TEXT_MODEL}`, () => nvidiaChat(env, SMART_TEXT_MODEL, ping, 400));
+    for (const m of VISION_MODELS) {
+      await run(`Visão: ${m}`, () =>
+        nvidiaChat(env, m, [{ role: 'user', content: [{ type: 'image_url', image_url: { url: tiny } }, { type: 'text', text: 'Qual a cor? Uma palavra.' }] }], 20),
+      );
+    }
+    for (const m of IMAGE_MODELS) await run(`Imagem: ${m}`, async () => (await callGenAI(env, m, genPayload(m, 'a red apple', 1024, 1024))).model);
+  }
+  await run(`Reserva texto: ${CF_TEXT_MODEL}`, () => workersAIChat(env, ping));
+  return json({ results });
+}
 
 // ───────────────────────── Contas e login ─────────────────────────
 const DEFAULT_ADMIN = 'zeislazaro@gmail.com';
@@ -541,6 +679,7 @@ export default {
       if (path === '/api/auth/me') return handleMe(user, env);
       if (path.startsWith('/api/admin/')) {
         if (!isAdmin(user, env)) return json({ error: 'Só o administrador pode fazer isso' }, 403);
+        if (path === '/api/admin/diag') return handleDiag(env);
         return handleAdmin(path, request, env);
       }
       if (path === '/api/chat') return (await checkLimit(user, env, 'chat')) || handleChat(request, env);
