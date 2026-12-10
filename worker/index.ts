@@ -43,7 +43,11 @@ const VISION_MODELS = [
   'nvidia/llama-3.1-nemotron-nano-vl-8b-v1',
 ];
 const CF_VISION_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
-const IMAGE_MODELS = ['black-forest-labs/flux.1-dev', 'black-forest-labs/flux.1-schnell'];
+const IMAGE_MODELS = ['black-forest-labs/flux.1-dev', 'black-forest-labs/flux.1-schnell', 'black-forest-labs/flux.2-klein-4b', 'stabilityai/stable-diffusion-3-medium'];
+// Reserva na Cloudflare (grátis), do melhor para o mais simples.
+const CF_IMAGE_MODELS = ['@cf/black-forest-labs/flux-1-schnell', '@cf/leonardo/lucid-origin', '@cf/bytedance/stable-diffusion-xl-lightning'];
+// Modelos que a chave não tem (404 "Function not found"): pula nas próximas vezes.
+const unavailable = new Set<string>();
 const EDIT_MODELS = ['qwen/qwen-image-edit', 'black-forest-labs/flux.1-kontext-dev'];
 
 const BASE_PROMPT = `Você é o SalesMind AI, um assistente de vendas especialista, criado para corretores de imóveis e vendedores brasileiros.
@@ -531,22 +535,35 @@ async function generateImage(env: Env, prompt: string, w: number, h: number, err
     const models = [env.NVIDIA_IMAGE_MODEL, ...IMAGE_MODELS].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
     const sizes: [number, number][] = w === 1024 && h === 1024 ? [[1024, 1024]] : [[w, h], [1024, 1024]];
     for (const model of models) {
+      if (unavailable.has(model)) continue;
       for (const [sw, sh] of sizes) {
         try {
           return await callGenAI(env, model, genPayload(model, prompt, sw, sh, seed));
         } catch (e: any) {
           if (e instanceof Filtered) throw e;
-          errors.push(String(e?.message || e));
+          const msg = String(e?.message || e);
+          errors.push(msg.slice(0, 90));
+          if (/ 404:|Function not found|not found for account/i.test(msg)) {
+            unavailable.add(model);
+            break;
+          }
         }
       }
     }
   }
-  try {
-    const out: any = await env.AI.run(CF_IMAGE_MODEL as any, { prompt, steps: 8 } as any);
-    if (out?.image) return { image: `data:image/jpeg;base64,${out.image}`, model: CF_IMAGE_MODEL };
-    errors.push('Workers AI sem imagem');
-  } catch (e: any) {
-    errors.push(`Workers AI: ${String(e?.message || e)}`);
+  for (const cf of CF_IMAGE_MODELS) {
+    try {
+      const input: any = cf.includes('flux') ? { prompt, steps: 8 } : cf.includes('lucid') ? { prompt, width: Math.min(w, 1120), height: Math.min(h, 1120) } : { prompt, width: Math.min(w, 1024), height: Math.min(h, 1024) };
+      const out: any = await env.AI.run(cf as any, input);
+      if (out?.image && typeof out.image === 'string') return { image: `data:image/jpeg;base64,${out.image}`, model: cf };
+      if (out instanceof ReadableStream || out?.getReader) {
+        const bytes = new Uint8Array(await new Response(out as ReadableStream).arrayBuffer());
+        if (bytes.length > 1000) return { image: `data:image/png;base64,${toBase64(bytes)}`, model: cf };
+      }
+      errors.push(`${cf}: sem imagem`);
+    } catch (e: any) {
+      errors.push(`${cf}: ${String(e?.message || e).slice(0, 120)}`);
+    }
   }
   return null;
 }
@@ -555,6 +572,7 @@ async function generateImage(env: Env, prompt: string, w: number, h: number, err
 async function editImage(env: Env, prompt: string, image: string, errors: string[]): Promise<ImgResult | null> {
   if (!env.NVIDIA_API_KEY) return null;
   for (const model of EDIT_MODELS) {
+    if (unavailable.has(model)) continue;
     const payload: Record<string, unknown> = model.includes('kontext')
       ? { prompt, image, aspect_ratio: 'match_input_image', steps: 30, cfg_scale: 3.5, seed: 0 }
       : { prompt, image, seed: 0 };
@@ -628,7 +646,7 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
     errors.push(String((e as any)?.message || e));
   }
   console.error('Imagem falhou:', errors.join(' | '));
-  return json({ error: 'Não consegui criar a imagem agora. Tente de novo.', details: errors.slice(-4).join(' | ') }, 500);
+  return json({ error: 'Não consegui criar a imagem agora. Tente de novo.', details: errors.slice(-5).join(' | ') }, 500);
 }
 
 async function visionChat(env: Env, messages: Msg[], maxTokens = 2000): Promise<{ text: string; model: string }> {
