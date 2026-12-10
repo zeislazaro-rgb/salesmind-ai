@@ -3,7 +3,7 @@ import type { Metadata, Viewport } from 'next';
 
 export const metadata: Metadata = {
   title: 'SalesMind AI',
-  description: 'Assistente inteligente de vendas com IA open-source',
+  description: 'Assistente de vendas com IA: anúncios, WhatsApp, roteiros, imagens e planilhas',
   manifest: '/manifest.json',
   themeColor: '#0D7377'
 };
@@ -12,7 +12,8 @@ export const viewport: Viewport = {
   themeColor: '#0D7377',
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1
+  maximumScale: 1,
+  interactiveWidget: 'resizes-content'
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

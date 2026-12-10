@@ -1,157 +1,818 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 
+// ───────────────────────── Tipos ─────────────────────────
 interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  timestamp: Date;
+  image?: string; // foto enviada pelo usuário ou imagem criada pela IA
+  kind?: 'text' | 'image';
+  error?: boolean;
+  mode?: string;
+}
+interface Conversation {
+  id: string;
+  title: string;
+  messages: Message[];
+  updatedAt: number;
+}
+interface Tool {
+  id: string;
+  icon: string;
+  title: string;
+  desc: string;
+  template: string;
 }
 
-// Mostra negrito, itálico, listas e títulos que a IA manda em markdown,
-// em vez de aparecer ** e * soltos. O texto é escapado antes, então nada de HTML externo entra.
-function escapeHtml(t: string) {
-  return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-function inline(t: string) {
-  return t
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-    .replace(/`([^`]+)`/g, '<code class="bg-gray-100 rounded px-1">$1</code>');
-}
+// ───────────────────────── Ferramentas prontas ─────────────────────────
+const TOOLS: Tool[] = [
+  { id: 'anuncio', icon: '🏠', title: 'Anúncio de imóvel', desc: 'Site, Marketplace e Instagram',
+    template: 'Crie um anúncio para este imóvel:\nTipo: [casa/apartamento/terreno]\nBairro e cidade: [ ]\nQuartos/suítes: [ ]  Vagas: [ ]  Área: [ ] m²\nValor: R$ [ ] (venda/locação)\nDiferenciais: [ ]' },
+  { id: 'imagem', icon: '🎨', title: 'Criar imagem', desc: 'Arte, foto ilustrativa, post',
+    template: '' },
+  { id: 'foto', icon: '📷', title: 'Analisar foto', desc: 'Descreve e melhora fotos',
+    template: '' },
+  { id: 'whatsapp', icon: '💬', title: 'Resposta de WhatsApp', desc: 'Respostas que levam à visita',
+    template: 'O cliente me mandou:\n"[cole a mensagem do cliente]"\n\nContexto: [o que ele procura / imóvel de interesse]' },
+  { id: 'followup', icon: '🔁', title: 'Follow-up', desc: 'Sequência de 4 mensagens',
+    template: 'Cliente: [nome], interessado em [imóvel/produto]. Último contato: [o que aconteceu]. Crie uma sequência de follow-up.' },
+  { id: 'objecao', icon: '🛡️', title: 'Quebrar objeção', desc: 'Respostas para o "tá caro"',
+    template: 'O cliente disse: "[objeção, ex.: está caro / vou pensar / meu marido precisa ver]". Situação: [ ]' },
+  { id: 'roteiro', icon: '🎬', title: 'Roteiro de vídeo', desc: 'Reels, TikTok e Shorts',
+    template: 'Crie um roteiro de vídeo curto sobre: [imóvel / dica / tema]. Público: [ ]' },
+  { id: 'legenda', icon: '✍️', title: 'Legenda + hashtags', desc: 'Para Instagram e Facebook',
+    template: 'Crie legenda para um post sobre: [ ]' },
+  { id: 'email', icon: '📧', title: 'E-mail profissional', desc: 'Proposta, retorno, cobrança',
+    template: 'Escreva um e-mail para [quem] sobre [assunto]. Pontos importantes: [ ]' },
+  { id: 'ligacao', icon: '📞', title: 'Script de ligação', desc: 'Qualificar e agendar',
+    template: 'Crie um script de ligação para [tipo de cliente/lead] interessado em [ ].' },
+  { id: 'planilha', icon: '📊', title: 'Planilha', desc: 'Tabelas para baixar em Excel',
+    template: 'Monte uma planilha de [ex.: controle de leads / comissões / imóveis] com as colunas: [ ]' },
+  { id: 'plano', icon: '🗺️', title: 'Plano de vendas', desc: 'Metas e ações por semana',
+    template: 'Monte um plano de vendas para [período] com meta de [ ]. Hoje eu uso: [canais].' },
+];
+const toolById = (id?: string) => TOOLS.find((t) => t.id === id);
+
+// ───────────────────────── Utilidades ─────────────────────────
+const uid = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : String(Date.now() + Math.random()));
+const stripThink = (t: string) => t.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+
 function renderMarkdown(md: string) {
-  const lines = escapeHtml(md).split('\n');
-  let html = '';
-  let list: 'ul' | 'ol' | null = null;
-  const close = () => { if (list) { html += `</${list}>`; list = null; } };
-  for (const raw of lines) {
-    const line = raw.trimEnd();
-    const ul = line.match(/^\s*[*\-•]\s+(.*)$/);
-    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
-    const h = line.match(/^#{1,4}\s+(.*)$/);
-    if (ul) {
-      if (list !== 'ul') { close(); html += '<ul class="list-disc pl-5 space-y-1 my-1">'; list = 'ul'; }
-      html += `<li>${inline(ul[1])}</li>`;
-    } else if (ol) {
-      if (list !== 'ol') { close(); html += '<ol class="list-decimal pl-5 space-y-1 my-1">'; list = 'ol'; }
-      html += `<li>${inline(ol[1])}</li>`;
-    } else if (h) {
-      close(); html += `<p class="font-bold mt-2">${inline(h[1])}</p>`;
-    } else if (!line.trim()) {
-      close(); html += '<div class="h-2"></div>';
-    } else {
-      close(); html += `<p>${inline(line)}</p>`;
+  const html = marked.parse(stripThink(md), { gfm: true, breaks: true, async: false }) as string;
+  return DOMPurify.sanitize(html, { ADD_ATTR: ['target'] });
+}
+
+const store = {
+  get<T>(key: string, fallback: T): T {
+    try {
+      const v = localStorage.getItem(key);
+      return v ? (JSON.parse(v) as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  },
+  set(key: string, value: unknown) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  del(key: string) {
+    try { localStorage.removeItem(key); } catch { /* ignora */ }
+  },
+};
+
+function saveConversations(list: Conversation[]) {
+  const trimmed = list.slice(0, 50);
+  if (store.set('sm_convs', trimmed)) return;
+  // Sem espaço: guarda sem as imagens (elas são o que mais pesa).
+  store.set('sm_convs', trimmed.map((c) => ({ ...c, messages: c.messages.map((m) => ({ ...m, image: undefined })) })));
+}
+
+function download(filename: string, content: BlobPart, type: string) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function fileBase(text: string) {
+  const first = stripThink(text).split('\n').find((l) => l.trim()) || 'salesmind';
+  return (
+    first.replace(/[#*_`>|[\]]/g, '').trim().normalize('NFD').replace(/[̀-ͯ]/g, '')
+      .replace(/[^a-zA-Z0-9 -]/g, '').trim().slice(0, 40).replace(/\s+/g, '-').toLowerCase() || 'salesmind'
+  );
+}
+
+function extractTable(md: string): string[][] | null {
+  const lines = stripThink(md).split('\n').map((l) => l.trim());
+  const start = lines.findIndex((l, i) => l.startsWith('|') && /^\|?\s*:?-{2,}/.test(lines[i + 1] || ''));
+  if (start < 0) return null;
+  const rows: string[][] = [];
+  for (let i = start; i < lines.length && lines[i].startsWith('|'); i++) {
+    if (i === start + 1) continue;
+    rows.push(lines[i].replace(/^\||\|$/g, '').split('|').map((c) => c.trim().replace(/\*\*/g, '')));
+  }
+  return rows.length ? rows : null;
+}
+
+function toCSV(rows: string[][]) {
+  // Ponto e vírgula + BOM: abre certinho no Excel em português.
+  return '﻿' + rows.map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(';')).join('\r\n');
+}
+
+function docHtml(title: string, bodyHtml: string) {
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>${title}</title>
+<style>body{font-family:Calibri,Arial,sans-serif;font-size:12pt;line-height:1.5;color:#1a1a1a;max-width:720px;margin:32px auto;padding:0 16px}
+h1,h2,h3{color:#0D7377}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 8px;text-align:left}th{background:#E6F4F4}
+.rodape{margin-top:32px;font-size:9pt;color:#888}</style></head><body>${bodyHtml}<p class="rodape">Gerado com SalesMind AI</p></body></html>`;
+}
+
+async function resizeImage(file: File, max = 1024): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result as string);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = reject;
+    i.src = dataUrl;
+  });
+  const scale = Math.min(1, max / Math.max(img.width, img.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.85);
+}
+
+// ───────────────────────── Ícones ─────────────────────────
+const Icon = {
+  menu: <path d="M4 6h16M4 12h16M4 18h16" />,
+  plus: <path d="M12 5v14M5 12h14" />,
+  send: <path d="M5 12h14M13 6l6 6-6 6" />,
+  stop: <rect x="7" y="7" width="10" height="10" rx="1.5" />,
+  camera: <><path d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" /></>,
+  mic: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></>,
+  copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" /></>,
+  download: <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />,
+  speaker: <><path d="M4 9h4l5-4v14l-5-4H4z" /><path d="M16 9a4 4 0 0 1 0 6" /></>,
+  redo: <path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" />,
+  trash: <path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13" />,
+  close: <path d="M6 6l12 12M18 6L6 18" />,
+  check: <path d="M5 12l5 5L20 7" />,
+  lock: <><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></>,
+};
+function Svg({ name, className = 'w-5 h-5' }: { name: keyof typeof Icon; className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden>
+      {Icon[name]}
+    </svg>
+  );
+}
+
+// ───────────────────────── Página ─────────────────────────
+export default function Home() {
+  const [ready, setReady] = useState(false);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [currentId, setCurrentId] = useState<string>('');
+  const [input, setInput] = useState('');
+  const [mode, setMode] = useState<string>('');
+  const [imageFormat, setImageFormat] = useState<'quadrado' | 'vertical' | 'horizontal'>('quadrado');
+  const [pendingImage, setPendingImage] = useState<string>('');
+  const [loading, setLoading] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const [password, setPassword] = useState('');
+  const [needPassword, setNeedPassword] = useState(false);
+  const [pwInput, setPwInput] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [modelInfo, setModelInfo] = useState('');
+  const [listening, setListening] = useState(false);
+  const [toast, setToast] = useState('');
+
+  const abortRef = useRef<AbortController | null>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const recRef = useRef<any>(null);
+
+  const current = conversations.find((c) => c.id === currentId);
+  const messages = current?.messages || [];
+  const canDictate = typeof window !== 'undefined' && ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window);
+
+  // Carrega conversas e senha salvas no aparelho.
+  useEffect(() => {
+    const convs = store.get<Conversation[]>('sm_convs', []);
+    setConversations(convs);
+    setCurrentId(convs[0]?.id || '');
+    const pw = store.get<string>('sm_pw', '');
+    setPassword(pw);
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((h) => {
+        setModelInfo(h.textModel || '');
+        if (h.passwordRequired && !pw) setNeedPassword(true);
+      })
+      .catch(() => {});
+    setReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (ready) saveConversations(conversations);
+  }, [conversations, ready]);
+
+  useEffect(() => {
+    if (messages.length) endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, messages[messages.length - 1]?.content]);
+
+  // Caixa de texto cresce conforme o texto.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 180) + 'px';
+  }, [input]);
+
+  const showToast = (t: string) => {
+    setToast(t);
+    setTimeout(() => setToast(''), 1800);
+  };
+
+  function updateConversation(id: string, fn: (c: Conversation) => Conversation) {
+    setConversations((list) => {
+      const next = list.map((c) => (c.id === id ? fn(c) : c));
+      return next.sort((a, b) => b.updatedAt - a.updatedAt);
+    });
+  }
+
+  function newChat() {
+    abortRef.current?.abort();
+    setCurrentId('');
+    setMode('');
+    setInput('');
+    setPendingImage('');
+    setDrawer(false);
+  }
+
+  function pickTool(t: Tool) {
+    setMode(t.id);
+    if (t.id === 'foto') {
+      fileRef.current?.click();
+      return;
+    }
+    setInput(t.template);
+    setTimeout(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const i = t.template.indexOf('[');
+      if (i >= 0) el.setSelectionRange(i, t.template.indexOf(']', i) + 1);
+    }, 50);
+  }
+
+  async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      const img = await resizeImage(f);
+      setPendingImage(img);
+      if (!mode || mode === 'imagem') setMode('foto');
+      inputRef.current?.focus();
+    } catch {
+      showToast('Não consegui abrir essa foto');
     }
   }
-  close();
-  return html;
-}
 
-export default function Home() {
-  const [messages, setMessages] = useState<Message[]>([
-    { id: '1', role: 'assistant', content: 'Olá! Sou o SalesMind AI, seu assistente de vendas. Como posso ajudar você hoje?', timestamp: new Date() }
-  ]);
-  const [input, setInput] = useState('');
-  const [loading, setLoading] = useState(false);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  function toggleDictation() {
+    if (listening) {
+      recRef.current?.stop();
+      return;
+    }
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) return;
+    const rec = new SR();
+    rec.lang = 'pt-BR';
+    rec.interimResults = false;
+    rec.continuous = false;
+    const base = input;
+    rec.onresult = (ev: any) => {
+      const text = Array.from(ev.results).map((r: any) => r[0].transcript).join(' ');
+      setInput((base ? base + ' ' : '') + text);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    recRef.current = rec;
+    setListening(true);
+    rec.start();
+  }
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
+  async function apiFetch(path: string, body: unknown, signal?: AbortSignal) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-App-Password': password },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (res.status === 401) {
+      setNeedPassword(true);
+      throw new Error('Senha necessária');
+    }
+    return res;
+  }
 
-  useEffect(scrollToBottom, [messages]);
+  async function send(opts?: { text?: string; regenerate?: boolean }) {
+    if (loading) return;
+    let convId = currentId;
+    let history = messages;
+    let text = (opts?.text ?? input).trim();
+    let image = pendingImage;
+    let usedMode = mode;
 
-  const sendMessage = async () => {
-    if (!input.trim() || loading) return;
+    if (opts?.regenerate) {
+      // Refazer: apaga a última resposta e reenvia a última pergunta.
+      const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+      if (!lastUser || !current) return;
+      const idx = messages.lastIndexOf(lastUser);
+      history = messages.slice(0, idx);
+      text = lastUser.content;
+      image = lastUser.image || '';
+      usedMode = lastUser.mode || '';
+      updateConversation(current.id, (c) => ({ ...c, messages: c.messages.slice(0, idx + 1), updatedAt: Date.now() }));
+    } else {
+      if (!text && !image) return;
+      if (usedMode === 'imagem' && !text) return showToast('Descreva a imagem que você quer');
+      const userMsg: Message = { id: uid(), role: 'user', content: text, image: image || undefined, mode: usedMode || undefined };
+      if (!convId) {
+        convId = uid();
+        const title = (text || 'Foto').replace(/\[|\]/g, '').split('\n')[0].slice(0, 48);
+        const conv: Conversation = { id: convId, title, messages: [userMsg], updatedAt: Date.now() };
+        setConversations((l) => [conv, ...l]);
+        setCurrentId(convId);
+      } else {
+        updateConversation(convId, (c) => ({ ...c, messages: [...c.messages, userMsg], updatedAt: Date.now() }));
+      }
+      setInput('');
+      setPendingImage('');
+    }
 
-    const userMsg: Message = { id: crypto.randomUUID(), role: 'user', content: input, timestamp: new Date() };
-    setMessages(prev => [...prev, userMsg]);
-    setInput('');
+    const replyId = uid();
+    const isImageJob = usedMode === 'imagem';
+    const placeholder: Message = { id: replyId, role: 'assistant', content: '', kind: isImageJob ? 'image' : 'text' };
+    updateConversation(convId, (c) => ({ ...c, messages: [...c.messages, placeholder], updatedAt: Date.now() }));
+    const patch = (p: Partial<Message>) =>
+      updateConversation(convId, (c) => ({ ...c, messages: c.messages.map((m) => (m.id === replyId ? { ...m, ...p } : m)) }));
+
     setLoading(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL || '';
-      const res = await fetch(`${apiBase}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // Manda as últimas mensagens junto, para a IA lembrar do que já foi conversado.
-        body: JSON.stringify({
-          message: userMsg.content,
-          history: messages.slice(1).slice(-10).map(m => ({ role: m.role, content: m.content }))
-        })
-      });
-      const data = await res.json();
-      const aiMsg: Message = { id: crypto.randomUUID(), role: 'assistant', content: data.response || 'Desculpe, ocorreu um erro.', timestamp: new Date() };
-      setMessages(prev => [...prev, aiMsg]);
-    } catch {
-      setMessages(prev => [...prev, { id: crypto.randomUUID(), role: 'assistant', content: 'Erro de conexão. Verifique se a API está rodando.', timestamp: new Date() }]);
+      if (isImageJob) {
+        const res = await apiFetch('/api/image', { prompt: text, formato: imageFormat }, controller.signal);
+        const data = await res.json();
+        if (!res.ok || !data.image) throw new Error(data.error || 'Não consegui criar a imagem');
+        patch({ image: data.image, content: text });
+      } else {
+        const res = await apiFetch(
+          '/api/chat',
+          {
+            message: text,
+            mode: usedMode || undefined,
+            image: image || undefined,
+            history: history
+              .filter((m) => m.kind !== 'image' && !m.error && m.content)
+              .slice(-12)
+              .map((m) => ({ role: m.role, content: m.content })),
+          },
+          controller.signal,
+        );
+        const type = res.headers.get('content-type') || '';
+        if (!res.ok || type.includes('application/json')) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || 'Erro ao responder');
+        }
+        const model = res.headers.get('x-model');
+        if (model) setModelInfo(model);
+        const reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        let acc = '';
+        let last = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          acc += decoder.decode(value, { stream: true });
+          const now = Date.now();
+          if (now - last > 60) {
+            patch({ content: acc });
+            last = now;
+          }
+        }
+        acc += decoder.decode();
+        patch({ content: stripThink(acc) || 'Desculpe, não recebi resposta. Toque em Refazer.' });
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        patch({ content: '', error: false });
+        updateConversation(convId, (c) => ({
+          ...c,
+          messages: c.messages.filter((m) => !(m.id === replyId && !m.content && !m.image)),
+        }));
+      } else {
+        patch({ content: `⚠️ ${err?.message || 'Erro de conexão. Tente de novo.'}`, error: true, kind: 'text' });
+      }
     } finally {
       setLoading(false);
+      abortRef.current = null;
     }
-  };
+  }
 
+  async function login() {
+    setPwError('');
+    try {
+      const res = await fetch('/api/login', { method: 'POST', headers: { 'X-App-Password': pwInput } });
+      if (!res.ok) return setPwError('Senha incorreta');
+      setPassword(pwInput);
+      store.set('sm_pw', pwInput);
+      setNeedPassword(false);
+      setPwInput('');
+    } catch {
+      setPwError('Sem conexão');
+    }
+  }
+
+  function deleteConversation(id: string) {
+    setConversations((l) => l.filter((c) => c.id !== id));
+    if (id === currentId) setCurrentId('');
+  }
+
+  // Ações de cada resposta
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(stripThink(text));
+      showToast('Copiado!');
+    } catch {
+      showToast('Não consegui copiar');
+    }
+  }
+  function speak(text: string) {
+    if (!('speechSynthesis' in window)) return showToast('Seu navegador não lê em voz alta');
+    if (speechSynthesis.speaking) return speechSynthesis.cancel();
+    const plain = stripThink(text).replace(/[#*_`>|]/g, '').replace(/\n+/g, '. ');
+    const u = new SpeechSynthesisUtterance(plain);
+    u.lang = 'pt-BR';
+    const v = speechSynthesis.getVoices().find((x) => x.lang?.toLowerCase().startsWith('pt'));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  }
+  function exportAs(m: Message, fmt: 'txt' | 'doc' | 'pdf' | 'csv') {
+    const name = fileBase(m.content);
+    const clean = stripThink(m.content);
+    if (fmt === 'txt') return download(`${name}.txt`, clean.replace(/\*\*/g, ''), 'text/plain;charset=utf-8');
+    if (fmt === 'csv') {
+      const rows = extractTable(m.content);
+      if (!rows) return showToast('Essa resposta não tem tabela');
+      return download(`${name}.csv`, toCSV(rows), 'text/csv;charset=utf-8');
+    }
+    const html = docHtml(name, renderMarkdown(clean));
+    if (fmt === 'doc') return download(`${name}.doc`, '﻿' + html, 'application/msword');
+    const w = window.open('', '_blank');
+    if (!w) return showToast('Permita pop-ups para gerar o PDF');
+    w.document.write(html + '<script>window.onload=()=>setTimeout(()=>window.print(),300)<\/script>');
+    w.document.close();
+  }
+
+  const activeTool = toolById(mode);
+  const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
+
+  // ───────────── Tela de senha ─────────────
+  if (needPassword) {
+    return (
+      <main className="min-h-[100dvh] bg-gradient-to-br from-[#062F31] via-[#0A4F52] to-[#0D7377] flex items-center justify-center p-6">
+        <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl p-7">
+          <div className="w-14 h-14 rounded-2xl bg-[#0D7377] text-white flex items-center justify-center mb-5">
+            <Svg name="lock" className="w-7 h-7" />
+          </div>
+          <h1 className="text-2xl font-bold text-gray-900">SalesMind AI</h1>
+          <p className="text-sm text-gray-500 mt-1 mb-6">Digite a senha de acesso para continuar.</p>
+          <input
+            type="password"
+            value={pwInput}
+            onChange={(e) => setPwInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && login()}
+            placeholder="Senha"
+            autoFocus
+            className="w-full border border-gray-300 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-[#0D7377]"
+          />
+          {pwError && <p className="text-sm text-red-600 mt-2">{pwError}</p>}
+          <button onClick={login} className="w-full mt-4 bg-[#0D7377] text-white font-semibold rounded-xl py-3 active:scale-[0.98] transition">
+            Entrar
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  // ───────────── Tela principal ─────────────
   return (
-    <div className="chat-container bg-gray-50">
-      {/* Header */}
-      <header className="bg-[#0D7377] text-white p-4 shadow-md">
-        <h1 className="text-xl font-bold">SalesMind AI</h1>
-        <p className="text-xs opacity-80">Assistente de Vendas Inteligente</p>
+    <div className="h-[100dvh] flex flex-col bg-[#F4F6F6]">
+      {/* Cabeçalho */}
+      <header className="shrink-0 bg-gradient-to-r from-[#073B3D] to-[#0D7377] text-white px-3 py-3 flex items-center gap-2 shadow-md z-20">
+        <button onClick={() => setDrawer(true)} className="p-2 rounded-xl hover:bg-white/10" aria-label="Conversas">
+          <Svg name="menu" />
+        </button>
+        <div className="flex-1 min-w-0">
+          <h1 className="text-lg font-bold leading-tight">SalesMind AI</h1>
+          <p className="text-[11px] opacity-75 truncate">{current?.title || 'Assistente de vendas'}</p>
+        </div>
+        <button onClick={newChat} className="flex items-center gap-1 bg-white/15 hover:bg-white/25 rounded-xl px-3 py-2 text-sm font-medium">
+          <Svg name="plus" className="w-4 h-4" /> Nova
+        </button>
       </header>
 
-      {/* Messages */}
-      <div className="chat-messages space-y-3">
-        {messages.map(msg => (
-          <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-            <div className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm ${
-              msg.role === 'user'
-                ? 'bg-[#0D7377] text-white rounded-br-none'
-                : 'bg-white border border-gray-200 text-gray-800 rounded-bl-none shadow-sm'
-            }`}>
-              {msg.role === 'assistant'
-                ? <div className="leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content) }} />
-                : <p className="whitespace-pre-wrap">{msg.content}</p>}
-              <span className={`text-[10px] mt-1 block ${msg.role === 'user' ? 'opacity-70' : 'text-gray-400'}`}>
-                {msg.timestamp.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
-              </span>
-            </div>
-          </div>
-        ))}
-        {loading && (
-          <div className="flex justify-start">
-            <div className="bg-white border border-gray-200 rounded-2xl rounded-bl-none px-4 py-3 shadow-sm">
-              <div className="flex gap-1">
-                <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
-                <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
+      {/* Mensagens */}
+      <main className="flex-1 overflow-y-auto px-3 pt-4 pb-4">
+        <div className="max-w-3xl mx-auto">
+          {messages.length === 0 ? (
+            <section>
+              <div className="rounded-3xl bg-gradient-to-br from-[#0D7377] to-[#073B3D] text-white p-6 mb-5 shadow-lg relative overflow-hidden">
+                <div className="absolute -right-10 -top-10 w-40 h-40 rounded-full bg-white/10" />
+                <div className="absolute -right-4 bottom-[-50px] w-32 h-32 rounded-full bg-white/5" />
+                <p className="text-sm opacity-80 mb-1">Olá! 👋</p>
+                <h2 className="text-2xl font-bold leading-snug mb-2">O que vamos vender hoje?</h2>
+                <p className="text-sm opacity-85">Escolha uma ferramenta ou escreva qualquer pedido. Também crio imagens, analiso fotos e monto planilhas para baixar.</p>
               </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                {TOOLS.map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => pickTool(t)}
+                    className="text-left bg-white rounded-2xl p-4 border border-gray-100 shadow-sm hover:shadow-md hover:border-[#0D7377]/40 active:scale-[0.98] transition"
+                  >
+                    <div className="text-2xl mb-2">{t.icon}</div>
+                    <div className="font-semibold text-sm text-gray-900">{t.title}</div>
+                    <div className="text-xs text-gray-500 mt-0.5">{t.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <div className="space-y-4">
+              {messages.map((m) => (
+                <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                  {m.role === 'user' ? (
+                    <div className="max-w-[85%] bg-[#0D7377] text-white rounded-2xl rounded-br-md px-4 py-3 shadow-sm">
+                      {m.mode && toolById(m.mode) && (
+                        <div className="text-[11px] opacity-80 mb-1">{toolById(m.mode)!.icon} {toolById(m.mode)!.title}</div>
+                      )}
+                      {m.image && <img src={m.image} alt="Foto enviada" className="rounded-xl mb-2 max-h-60 w-auto" />}
+                      {m.content && <p className="whitespace-pre-wrap text-[15px] leading-relaxed">{m.content}</p>}
+                    </div>
+                  ) : (
+                    <div className={`w-full max-w-[95%] bg-white rounded-2xl rounded-bl-md px-4 py-3 shadow-sm border ${m.error ? 'border-red-200' : 'border-gray-100'}`}>
+                      {m.kind === 'image' ? (
+                        m.image ? (
+                          <div>
+                            <img src={m.image} alt={m.content} className="rounded-xl w-full" />
+                            <div className="flex gap-2 mt-3">
+                              <a href={m.image} download={`${fileBase(m.content)}.jpg`} className="flex items-center gap-1.5 text-sm font-medium bg-[#0D7377] text-white rounded-xl px-3 py-2">
+                                <Svg name="download" className="w-4 h-4" /> Baixar imagem
+                              </a>
+                              {m.id === lastAssistantId && !loading && (
+                                <button onClick={() => send({ regenerate: true })} className="flex items-center gap-1.5 text-sm font-medium bg-gray-100 rounded-xl px-3 py-2">
+                                  <Svg name="redo" className="w-4 h-4" /> Outra versão
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="aspect-square w-full max-w-sm rounded-xl bg-gradient-to-br from-gray-100 to-gray-200 animate-pulse flex items-center justify-center text-sm text-gray-500">
+                            🎨 Criando sua imagem…
+                          </div>
+                        )
+                      ) : m.content ? (
+                        <>
+                          <div className="md text-[15px]" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />
+                          {!(loading && m.id === lastAssistantId) && !m.error && (
+                            <MessageActions
+                              onCopy={() => copy(m.content)}
+                              onSpeak={() => speak(m.content)}
+                              onExport={(f) => exportAs(m, f)}
+                              onRedo={m.id === lastAssistantId ? () => send({ regenerate: true }) : undefined}
+                              hasTable={Boolean(extractTable(m.content))}
+                            />
+                          )}
+                          {m.error && m.id === lastAssistantId && (
+                            <button onClick={() => send({ regenerate: true })} className="mt-2 text-sm font-medium text-[#0D7377]">Tentar de novo</button>
+                          )}
+                        </>
+                      ) : (
+                        <div className="flex gap-1.5 py-1">
+                          {[0, 150, 300].map((d) => (
+                            <span key={d} className="w-2 h-2 bg-[#0D7377]/60 rounded-full animate-bounce" style={{ animationDelay: `${d}ms` }} />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
-          </div>
-        )}
-        <div ref={messagesEndRef} />
-      </div>
+          )}
+          <div ref={endRef} />
+        </div>
+      </main>
 
-      {/* Input */}
-      <div className="chat-input-area">
-        <input
-          type="text"
-          value={input}
-          onChange={e => setInput(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && sendMessage()}
-          placeholder="Digite sua mensagem..."
-          className="flex-1 border border-gray-300 rounded-full px-4 py-3 text-sm focus:outline-none focus:border-[#0D7377] focus:ring-1 focus:ring-[#0D7377]"
-          disabled={loading}
-        />
-        <button
-          onClick={sendMessage}
-          disabled={!input.trim() || loading}
-          className="bg-[#0D7377] text-white rounded-full w-12 h-12 flex items-center justify-center disabled:opacity-50 active:scale-95 transition-transform"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
-            <path d="M3.478 2.404a.75.75 0 0 0-.926.941l2.432 7.905H13.5a.75.75 0 0 1 0 1.5H4.984l-2.432 7.905a.75.75 0 0 0 .926.94 60.519 60.519 0 0 0 18.445-8.986.75.75 0 0 0 0-1.218A60.517 60.517 0 0 0 3.478 2.404Z" />
-          </svg>
-        </button>
+      {/* Área de digitação */}
+      <footer className="shrink-0 bg-white border-t border-gray-200 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] z-10">
+        <div className="max-w-3xl mx-auto">
+          {(activeTool || pendingImage) && (
+            <div className="flex items-center gap-2 mb-2 flex-wrap">
+              {activeTool && (
+                <span className="inline-flex items-center gap-1.5 bg-[#E6F4F4] text-[#0A5B5E] text-xs font-semibold rounded-full pl-3 pr-1 py-1">
+                  {activeTool.icon} {activeTool.title}
+                  <button onClick={() => setMode('')} className="p-1 rounded-full hover:bg-black/5" aria-label="Tirar ferramenta">
+                    <Svg name="close" className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              )}
+              {mode === 'imagem' &&
+                (['quadrado', 'vertical', 'horizontal'] as const).map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setImageFormat(f)}
+                    className={`text-xs rounded-full px-3 py-1 border ${imageFormat === f ? 'bg-[#0D7377] text-white border-[#0D7377]' : 'border-gray-300 text-gray-600'}`}
+                  >
+                    {f === 'quadrado' ? '◻ Quadrado' : f === 'vertical' ? '▯ Stories' : '▭ Horizontal'}
+                  </button>
+                ))}
+              {pendingImage && (
+                <span className="relative inline-block">
+                  <img src={pendingImage} alt="Foto anexada" className="h-14 w-14 object-cover rounded-xl border" />
+                  <button onClick={() => setPendingImage('')} className="absolute -top-2 -right-2 bg-gray-800 text-white rounded-full p-0.5" aria-label="Remover foto">
+                    <Svg name="close" className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+            <button onClick={() => fileRef.current?.click()} className="p-3 rounded-full text-gray-500 hover:bg-gray-100 shrink-0" aria-label="Enviar foto">
+              <Svg name="camera" />
+            </button>
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 768) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+              placeholder={mode === 'imagem' ? 'Descreva a imagem…' : pendingImage ? 'O que quer saber da foto?' : 'Digite sua mensagem…'}
+              className="flex-1 resize-none border border-gray-300 rounded-3xl px-4 py-3 text-[15px] leading-snug focus:outline-none focus:border-[#0D7377] focus:ring-1 focus:ring-[#0D7377] max-h-[180px]"
+            />
+            {canDictate && !input.trim() && !loading ? (
+              <button
+                onClick={toggleDictation}
+                className={`rounded-full w-12 h-12 flex items-center justify-center shrink-0 ${listening ? 'bg-red-500 text-white animate-pulse' : 'bg-gray-100 text-gray-600'}`}
+                aria-label="Ditar"
+              >
+                <Svg name="mic" />
+              </button>
+            ) : (
+              <button
+                onClick={() => (loading ? abortRef.current?.abort() : send())}
+                disabled={!loading && !input.trim() && !pendingImage}
+                className="bg-[#0D7377] text-white rounded-full w-12 h-12 flex items-center justify-center shrink-0 disabled:opacity-40 active:scale-95 transition"
+                aria-label={loading ? 'Parar' : 'Enviar'}
+              >
+                <Svg name={loading ? 'stop' : 'send'} />
+              </button>
+            )}
+          </div>
+        </div>
+        <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={onPickFile} />
+      </footer>
+
+      {/* Gaveta de conversas */}
+      {drawer && (
+        <div className="fixed inset-0 z-40 flex">
+          <div className="w-[85%] max-w-xs bg-white h-full shadow-2xl flex flex-col">
+            <div className="p-4 bg-gradient-to-r from-[#073B3D] to-[#0D7377] text-white">
+              <div className="font-bold text-lg">SalesMind AI</div>
+              <div className="text-[11px] opacity-75 truncate">IA: {modelInfo || '—'}</div>
+            </div>
+            <button onClick={newChat} className="m-3 flex items-center justify-center gap-2 bg-[#0D7377] text-white rounded-xl py-2.5 font-medium">
+              <Svg name="plus" className="w-4 h-4" /> Nova conversa
+            </button>
+            <div className="flex-1 overflow-y-auto px-2">
+              {conversations.length === 0 && <p className="text-sm text-gray-400 text-center mt-6">Nenhuma conversa ainda</p>}
+              {conversations.map((c) => (
+                <div key={c.id} className={`group flex items-center rounded-xl mb-1 ${c.id === currentId ? 'bg-[#E6F4F4]' : 'hover:bg-gray-50'}`}>
+                  <button
+                    onClick={() => {
+                      setCurrentId(c.id);
+                      setDrawer(false);
+                    }}
+                    className="flex-1 text-left px-3 py-2.5 min-w-0"
+                  >
+                    <div className="text-sm font-medium truncate">{c.title}</div>
+                    <div className="text-[11px] text-gray-400">{new Date(c.updatedAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</div>
+                  </button>
+                  <button onClick={() => deleteConversation(c.id)} className="p-2 text-gray-400 hover:text-red-500" aria-label="Apagar conversa">
+                    <Svg name="trash" className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            {password && (
+              <button
+                onClick={() => {
+                  store.del('sm_pw');
+                  setPassword('');
+                  setNeedPassword(true);
+                  setDrawer(false);
+                }}
+                className="m-3 text-sm text-gray-500 border border-gray-200 rounded-xl py-2"
+              >
+                Sair
+              </button>
+            )}
+          </div>
+          <button className="flex-1 bg-black/40" onClick={() => setDrawer(false)} aria-label="Fechar" />
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 bg-gray-900 text-white text-sm rounded-full px-4 py-2 shadow-lg z-50 flex items-center gap-2">
+          <Svg name="check" className="w-4 h-4" /> {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ───────────────────────── Ações da resposta ─────────────────────────
+function MessageActions(props: {
+  onCopy: () => void;
+  onSpeak: () => void;
+  onExport: (f: 'txt' | 'doc' | 'pdf' | 'csv') => void;
+  onRedo?: () => void;
+  hasTable: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const btn = 'flex items-center gap-1 text-xs font-medium text-gray-500 hover:text-[#0D7377] hover:bg-[#E6F4F4] rounded-lg px-2 py-1.5';
+  const formats = useMemo(
+    () =>
+      [
+        { f: 'doc' as const, label: 'Word (.doc)' },
+        { f: 'pdf' as const, label: 'PDF' },
+        { f: 'txt' as const, label: 'Texto (.txt)' },
+        ...(props.hasTable ? [{ f: 'csv' as const, label: 'Planilha Excel (.csv)' }] : []),
+      ],
+    [props.hasTable],
+  );
+  return (
+    <div className="mt-3 pt-2 border-t border-gray-100">
+      <div className="flex flex-wrap gap-1">
+        <button className={btn} onClick={props.onCopy}><Svg name="copy" className="w-4 h-4" /> Copiar</button>
+        <button className={btn} onClick={() => setOpen((o) => !o)}><Svg name="download" className="w-4 h-4" /> Baixar</button>
+        <button className={btn} onClick={props.onSpeak}><Svg name="speaker" className="w-4 h-4" /> Ouvir</button>
+        {props.onRedo && <button className={btn} onClick={props.onRedo}><Svg name="redo" className="w-4 h-4" /> Refazer</button>}
       </div>
+      {open && (
+        <div className="flex flex-wrap gap-2 mt-2">
+          {formats.map(({ f, label }) => (
+            <button
+              key={f}
+              onClick={() => {
+                props.onExport(f);
+                setOpen(false);
+              }}
+              className={`text-xs rounded-full px-3 py-1.5 border ${f === 'csv' ? 'border-green-600 text-green-700 bg-green-50' : 'border-gray-300 text-gray-700'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
