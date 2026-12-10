@@ -43,7 +43,7 @@ async function askNvidia(env: Env, messages: { role: string; content: string }[]
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({ model, messages, max_tokens: 800, temperature: 0.7, stream: false }),
+    body: JSON.stringify({ model, messages, max_tokens: 2000, temperature: 0.7, stream: false }),
     signal: AbortSignal.timeout(25000),
   });
   if (!res.ok) throw new Error(`NVIDIA ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -54,7 +54,7 @@ async function askNvidia(env: Env, messages: { role: string; content: string }[]
 }
 
 async function askWorkersAI(env: Env, messages: { role: string; content: string }[]) {
-  const out = await env.AI.run(MODEL as any, { messages, max_tokens: 800, temperature: 0.7 } as any);
+  const out = await env.AI.run(MODEL as any, { messages, max_tokens: 2000, temperature: 0.7 } as any);
   return { text: cleanText(extractText(out)), model: MODEL };
 }
 
@@ -69,7 +69,7 @@ export default {
     if (url.pathname === '/api/chat') {
       if (request.method !== 'POST') return json({ error: 'Use POST' }, 405);
 
-      let body: { message?: string; conversationId?: string };
+      let body: { message?: string; conversationId?: string; history?: { role?: string; content?: string }[] };
       try {
         body = await request.json();
       } catch {
@@ -81,8 +81,14 @@ export default {
       if (message.length > 2000) return json({ error: 'Mensagem muito longa (máx. 2000 caracteres)' }, 413);
 
       try {
+        // Histórico curto da conversa (até 10 mensagens, cada uma cortada em 4000 caracteres).
+        const history = (Array.isArray(body.history) ? body.history : [])
+          .filter((m) => (m?.role === 'user' || m?.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+          .slice(-10)
+          .map((m) => ({ role: m.role as string, content: (m.content as string).slice(0, 4000) }));
         const messages = [
           { role: 'system', content: SYSTEM_PROMPT },
+          ...history,
           { role: 'user', content: message },
         ];
         let result;

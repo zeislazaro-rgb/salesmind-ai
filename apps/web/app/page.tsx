@@ -9,6 +9,45 @@ interface Message {
   timestamp: Date;
 }
 
+// Mostra negrito, itálico, listas e títulos que a IA manda em markdown,
+// em vez de aparecer ** e * soltos. O texto é escapado antes, então nada de HTML externo entra.
+function escapeHtml(t: string) {
+  return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function inline(t: string) {
+  return t
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .replace(/`([^`]+)`/g, '<code class="bg-gray-100 rounded px-1">$1</code>');
+}
+function renderMarkdown(md: string) {
+  const lines = escapeHtml(md).split('\n');
+  let html = '';
+  let list: 'ul' | 'ol' | null = null;
+  const close = () => { if (list) { html += `</${list}>`; list = null; } };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const ul = line.match(/^\s*[*\-•]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    const h = line.match(/^#{1,4}\s+(.*)$/);
+    if (ul) {
+      if (list !== 'ul') { close(); html += '<ul class="list-disc pl-5 space-y-1 my-1">'; list = 'ul'; }
+      html += `<li>${inline(ul[1])}</li>`;
+    } else if (ol) {
+      if (list !== 'ol') { close(); html += '<ol class="list-decimal pl-5 space-y-1 my-1">'; list = 'ol'; }
+      html += `<li>${inline(ol[1])}</li>`;
+    } else if (h) {
+      close(); html += `<p class="font-bold mt-2">${inline(h[1])}</p>`;
+    } else if (!line.trim()) {
+      close(); html += '<div class="h-2"></div>';
+    } else {
+      close(); html += `<p>${inline(line)}</p>`;
+    }
+  }
+  close();
+  return html;
+}
+
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([
     { id: '1', role: 'assistant', content: 'Olá! Sou o SalesMind AI, seu assistente de vendas. Como posso ajudar você hoje?', timestamp: new Date() }
@@ -36,7 +75,11 @@ export default function Home() {
       const res = await fetch(`${apiBase}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: input })
+        // Manda as últimas mensagens junto, para a IA lembrar do que já foi conversado.
+        body: JSON.stringify({
+          message: userMsg.content,
+          history: messages.slice(1).slice(-10).map(m => ({ role: m.role, content: m.content }))
+        })
       });
       const data = await res.json();
       const aiMsg: Message = { id: crypto.randomUUID(), role: 'assistant', content: data.response || 'Desculpe, ocorreu um erro.', timestamp: new Date() };
@@ -65,7 +108,9 @@ export default function Home() {
                 ? 'bg-[#0D7377] text-white rounded-br-none'
                 : 'bg-white border border-gray-200 text-gray-800 rounded-bl-none shadow-sm'
             }`}>
-              <p className="whitespace-pre-wrap">{msg.content}</p>
+              {msg.role === 'assistant'
+                ? <div className="leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content) }} />
+                : <p className="whitespace-pre-wrap">{msg.content}</p>}
               <span className={`text-[10px] mt-1 block ${msg.role === 'user' ? 'opacity-70' : 'text-gray-400'}`}>
                 {msg.timestamp.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
               </span>
