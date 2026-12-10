@@ -18,6 +18,7 @@ interface Env {
   NVIDIA_MODEL?: string;
   NVIDIA_VISION_MODEL?: string;
   NVIDIA_IMAGE_MODEL?: string;
+  SPEKO_API_KEY?: string;
 }
 
 type Msg = { role: string; content: any };
@@ -108,7 +109,7 @@ async function nvidiaChat(env: Env, model: string, messages: Msg[], maxTokens = 
     method: 'POST',
     headers: nvidiaHeaders(env),
     body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature, stream: false }),
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(110000),
   });
   if (!res.ok) throw new Error(`NVIDIA ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const text = cleanText(extractText(await res.json()));
@@ -660,6 +661,14 @@ async function handleDiag(env: Env) {
     }
     for (const m of IMAGE_MODELS) await run(`Imagem: ${m}`, async () => (await callGenAI(env, m, genPayload(m, 'a red apple', 1024, 1024))).model);
   }
+  if (env.SPEKO_API_KEY) {
+    await run('Narração Voz 4 (Speko)', async () => {
+      const r = await handleTTS(new Request('https://x', { method: 'POST', body: JSON.stringify({ text: 'Teste.' }) }), env);
+      const d: any = await r.json();
+      if (!d.audio) throw new Error(d.details || d.error);
+      return 'ok';
+    });
+  } else results.push({ item: 'Narração Voz 4 (Speko)', ok: false, detail: 'Falta o secret SPEKO_API_KEY', ms: 0 });
   await run('Pesquisa na web (buscador)', async () => {
     const r = await searchWeb('imóveis Indaiatuba');
     if (!r.length) throw new Error('buscador não devolveu resultados');
@@ -938,19 +947,93 @@ async function handleSkillDelete(request: Request, env: Env) {
   return json({ ok: true });
 }
 
+// ───────────────────────── Narração (Voz 4: Puck do Gemini TTS pela Speko) ─────────────────────────
+const VOZ4 = {
+  voice: 'Puck',
+  model: 'gemini-3.8-flash-lite-tts',
+  instructions: 'Português do Brasil nativo, sotaque paulista, jeito de corretor jovem e animado.',
+};
+
+// Mesma voz (Puck), entonação conforme o estilo do vídeo.
+const VOICE_TONE: Record<string, string> = {
+  anuncio: VOZ4.instructions,
+  terror:
+    'Português do Brasil nativo, sotaque paulista. Narrador de história de terror: voz baixa, grave e pausada, tensão crescente, quase sussurrando nos momentos de medo, pausas dramáticas antes das revelações.',
+  biblia: 'Português do Brasil nativo, sotaque paulista. Narrador épico e solene, voz firme e emocionante, como trailer de filme bíblico.',
+  motivacional: 'Português do Brasil nativo, sotaque paulista. Narrador motivacional intenso e inspirador, ritmo crescente, ênfase nas frases fortes.',
+};
+
+function pcmToWav(pcm: Uint8Array, rate = 24000) {
+  const h = new DataView(new ArrayBuffer(44));
+  const w = (o: number, t: string) => [...t].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF');
+  h.setUint32(4, 36 + pcm.length, true);
+  w(8, 'WAVE');
+  w(12, 'fmt ');
+  h.setUint32(16, 16, true);
+  h.setUint16(20, 1, true);
+  h.setUint16(22, 1, true);
+  h.setUint32(24, rate, true);
+  h.setUint32(28, rate * 2, true);
+  h.setUint16(32, 2, true);
+  h.setUint16(34, 16, true);
+  w(36, 'data');
+  h.setUint32(40, pcm.length, true);
+  const out = new Uint8Array(44 + pcm.length);
+  out.set(new Uint8Array(h.buffer), 0);
+  out.set(pcm, 44);
+  return out;
+}
+
+function toBase64(bytes: Uint8Array) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+async function handleTTS(request: Request, env: Env) {
+  if (!env.SPEKO_API_KEY) return json({ error: 'Narração desligada: falta o secret SPEKO_API_KEY na Cloudflare' }, 400);
+  const b = await readJson(request);
+  const text = String(b.text || '').trim().slice(0, 1500);
+  if (!text) return json({ error: 'Sem texto' }, 400);
+  const res = await fetch('https://api.speko.dev/v1/synthesize', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.SPEKO_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, intent: { language: 'pt-BR' }, ...VOZ4, instructions: VOICE_TONE[b.style] || VOZ4.instructions }),
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok) return json({ error: 'A Speko não gerou a narração', details: `${res.status}: ${(await res.text()).slice(0, 200)}` }, 502);
+  let type = res.headers.get('content-type') || 'audio/wav';
+  let bytes = new Uint8Array(await res.arrayBuffer());
+  if (type.includes('pcm') || type.includes('L16')) {
+    const rate = Number(type.match(/rate=(\d+)/)?.[1] || 24000);
+    bytes = pcmToWav(bytes, rate);
+    type = 'audio/wav';
+  }
+  return json({ audio: `data:${type.split(';')[0]};base64,${toBase64(bytes)}` });
+}
+
 // ───────────────────────── Roteiro de vídeo (cenas) ─────────────────────────
 async function handleVideoPlan(request: Request, env: Env) {
   const b = await readJson(request);
   const idea = String(b.prompt || '').trim().slice(0, 3000);
   if (!idea) return json({ error: 'Descreva o vídeo que você quer' }, 400);
-  const scenes = Math.max(3, Math.min(8, Number(b.scenes) || 5));
+  const style = ['anuncio', 'terror', 'biblia', 'motivacional'].includes(b.style) ? b.style : 'anuncio';
+  const scenes = Math.max(3, Math.min(14, Number(b.scenes) || (style === 'terror' ? 10 : style === 'anuncio' ? 6 : 8)));
+  const STYLE_BRIEF: Record<string, string> = {
+    anuncio: `Você é roteirista de vídeos curtos verticais (Reels/TikTok) para vendas e imóveis. Narração animada de corretor jovem. Imagens: fotografia realista cinematográfica.`,
+    terror: `Você é roteirista do canal "Terror Blox - BR": micro-histórias de TERROR PSICOLÓGICO narradas, com personagens e cenários em ANIMAÇÃO 3D DE BLOCOS no estilo Roblox. Estrutura: gancho assustador nos 3 primeiros segundos, tensão que cresce cena a cena, uma regra ou detalhe estranho, reviravolta perturbadora no fim e uma frase final que deixa o espectador arrepiado. Nada de gore explícito. Narração em primeira ou terceira pessoa, frases curtas, suspense. Imagens: "Roblox-style blocky 3D characters with cube heads and simple faces, low-poly voxel environment, dark horror atmosphere, fog, moonlight or flickering lamp, cinematic 3D render, eerie" — mantenha o MESMO personagem principal (descreva roupa e cor iguais em todas as cenas). Música: use "epic". Chamada final: algo como "Comenta se você teria coragem" ou "Segue para a parte 2".`,
+    biblia: `Você é roteirista de um canal de HISTÓRIAS DA BÍBLIA em tom ÉPICO para adolescentes. Fiel ao texto bíblico, narração grave e emocionante, gancho forte, clímax e uma lição curta no fim. Imagens: "epic biblical cinematic painting, dramatic god rays, ancient Middle East, realistic, volumetric light".`,
+    motivacional: `Você é roteirista de um canal dark de MOTIVAÇÃO/REFLEXÃO. Gancho que para o dedo, frases fortes, ritmo crescente e uma reflexão final marcante. Imagens: "cinematic moody photography, lone person, dramatic light, film look".`,
+  };
   const instr: Msg[] = [
     {
       role: 'system',
-      content: `Você é roteirista de vídeos curtos verticais (Reels/TikTok) para vendas. Crie um vídeo de ${scenes} cenas.
+      content: `${STYLE_BRIEF[style]}
+Crie um vídeo vertical de ${scenes} cenas.
 Responda SOMENTE com JSON válido, sem texto antes ou depois, neste formato:
-{"title":"título curto","music":"upbeat|calm|epic|lofi","cta":"chamada final curta","scenes":[{"caption":"texto na tela em português, no máximo 8 palavras, impactante","image_prompt":"English prompt for a photorealistic vertical 9:16 image of this scene, detailed lighting and camera, no text in the image"}]}
-A primeira cena é um gancho forte. A última fecha com a chamada para ação. Mantenha o mesmo estilo visual em todas as cenas.`,
+{"title":"título curto","music":"upbeat|calm|epic|lofi","cta":"chamada final curta","scenes":[{"caption":"texto grande na tela, no máximo 5 palavras","narration":"fala do narrador para esta cena em português do Brasil, 1 ou 2 frases, 12 a 24 palavras","image_prompt":"English prompt for a vertical 9:16 image of this scene, detailed composition, lighting, camera, no text, no watermark"}]}
+A narração das cenas, lida em sequência, forma um texto corrido e coerente.`,
     },
     { role: 'user', content: idea },
   ];
@@ -958,7 +1041,7 @@ A primeira cena é um gancho forte. A última fecha com a chamada para ação. M
   const models = env.NVIDIA_API_KEY ? [env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, 'deepseek-ai/deepseek-v4.1-flash'] : [];
   for (const m of models) {
     try {
-      raw = await nvidiaChat(env, m, instr, 3000, 0.7);
+      raw = await nvidiaChat(env, m, instr, 6000, 0.8);
       if (raw) break;
     } catch {
       /* próximo */
@@ -975,8 +1058,9 @@ A primeira cena é um gancho forte. A última fecha com a chamada para ação. M
   try {
     const plan = JSON.parse(match ? match[0] : raw);
     if (!Array.isArray(plan.scenes) || !plan.scenes.length) throw new Error('sem cenas');
-    plan.scenes = plan.scenes.slice(0, 8).map((sc: any) => ({
+    plan.scenes = plan.scenes.slice(0, 14).map((sc: any) => ({
       caption: String(sc.caption || '').slice(0, 80),
+      narration: String(sc.narration || sc.caption || '').slice(0, 400),
       image_prompt: String(sc.image_prompt || sc.caption || idea).slice(0, 800),
     }));
     return json(plan);
@@ -1045,6 +1129,7 @@ export default {
       }
       if (path === '/api/chat') return (await checkLimit(user, env, 'chat')) || handleChat(request, env);
       if (path === '/api/skills') return json({ skills: await getSkills(env) });
+      if (path === '/api/tts') return handleTTS(request, env);
       if (path === '/api/publish') return handlePublish(request, env, user);
       if (path === '/api/video-plan') return (await checkLimit(user, env, 'chat')) || handleVideoPlan(request, env);
       if (path === '/api/image') return (await checkLimit(user, env, 'image')) || handleImage(request, env);

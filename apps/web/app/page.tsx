@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { AppCard, extractHtml } from './AppPreview';
-import { renderVideo } from './video';
+import { renderVideo, type VideoStyle } from './video';
 import { SkillsPanel, type Skill } from './SkillsPanel';
 
 // ───────────────────────── Tipos ─────────────────────────
@@ -56,7 +56,7 @@ const TOOLS: Tool[] = [
     template: '' },
   { id: 'app', icon: '🎮', title: 'Criar app ou jogo', desc: 'Jogos, calculadoras, sites',
     template: 'Crie um [jogo / app / site] de [tema]. Quero que tenha: [ ]' },
-  { id: 'video', icon: '🎥', title: 'Criar vídeo', desc: 'Vertical, com música e legenda',
+  { id: 'video', icon: '🎥', title: 'Criar vídeo', desc: 'Narração, legenda e trilha',
     template: 'Vídeo de [assunto, ex.: casa 3 quartos com piscina] para Reels. Mostrar: [ ]' },
   { id: 'foto', icon: '📷', title: 'Analisar foto', desc: 'Descreve e melhora fotos',
     template: '' },
@@ -254,6 +254,7 @@ export default function Home() {
   const [diagOpen, setDiagOpen] = useState(false);
   const [smart, setSmart] = useState(false);
   const [web, setWeb] = useState(false);
+  const [videoStyle, setVideoStyle] = useState<VideoStyle>('anuncio');
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const liveVideos = useRef(new Set<string>());
@@ -512,35 +513,73 @@ export default function Home() {
 
     try {
       if (isVideoJob) {
+        // estilo: o escolhido nos botões ou detectado no pedido
+        let vStyle: VideoStyle = videoStyle;
+        if (/terror|medo|assombr|creepy|lenda|fantasma|blox/i.test(text)) vStyle = 'terror';
+        else if (/b[íi]bli|jesus|davi|mois[ée]s|profeta|deus/i.test(text)) vStyle = 'biblia';
+        else if (/motiva|reflex|disciplina|sucesso/i.test(text)) vStyle = 'motivacional';
         patch({ note: '📝 Escrevendo o roteiro…' });
-        const pr = await apiFetch('/api/video-plan', { prompt: text, scenes: 5 }, controller.signal);
+        const pr = await apiFetch('/api/video-plan', { prompt: text, style: vStyle }, controller.signal);
         const plan = await pr.json();
         if (!pr.ok || !plan.scenes) throw new Error(errorText(plan, 'Não consegui criar o roteiro'));
-        const images: string[] = [];
-        for (let i = 0; i < plan.scenes.length; i++) {
-          patch({ note: `🎨 Criando cena ${i + 1} de ${plan.scenes.length}…` });
-          const ir = await apiFetch('/api/image', { prompt: plan.scenes[i].image_prompt, formato: 'vertical', raw: true }, controller.signal);
-          const idata = await ir.json();
-          if (!ir.ok || !idata.image) throw new Error(errorText(idata, `Não consegui criar a cena ${i + 1}`));
-          images.push(idata.image);
-        }
-        patch({ note: '🎬 Montando o vídeo com música… deixe esta tela aberta' });
+        const n = plan.scenes.length;
+        const images: string[] = new Array(n);
+        const audios: (string | undefined)[] = new Array(n);
+        let doneImgs = 0;
+        let doneVoice = 0;
+        let voiceOff = false;
+        const progress = () =>
+          patch({ note: `🎨 Cenas ${doneImgs}/${n}${voiceOff ? '' : ` · 🎙️ Narração ${doneVoice}/${n}`}` });
+        progress();
+        // narração (Voz 4) em paralelo com as imagens
+        const voiceJob = (async () => {
+          for (let i = 0; i < n; i++) {
+            if (voiceOff) break;
+            try {
+              const tr = await apiFetch('/api/tts', { text: plan.scenes[i].narration, style: vStyle }, controller.signal);
+              const td = await tr.json();
+              if (tr.ok && td.audio) audios[i] = td.audio;
+              else if (tr.status === 400) voiceOff = true; // sem chave da Speko: segue só com trilha
+            } catch (e: any) {
+              if (e?.name === 'AbortError') throw e;
+            }
+            doneVoice++;
+            progress();
+          }
+        })();
+        // imagens, 3 de cada vez
+        let next = 0;
+        const worker = async () => {
+          while (next < n) {
+            const i = next++;
+            const ir = await apiFetch('/api/image', { prompt: plan.scenes[i].image_prompt, formato: 'vertical', raw: true }, controller.signal);
+            const idata = await ir.json();
+            if (!ir.ok || !idata.image) throw new Error(errorText(idata, `Não consegui criar a cena ${i + 1}`));
+            images[i] = idata.image;
+            doneImgs++;
+            progress();
+          }
+        };
+        await Promise.all([worker(), worker(), worker()]);
+        await voiceJob;
+        patch({ note: '🎬 Montando o vídeo… deixe esta tela aberta' });
         const vid = await renderVideo({
-          images,
-          captions: plan.scenes.map((sc: any) => sc.caption),
+          scenes: plan.scenes.map((sc: any, i: number) => ({ image: images[i], caption: sc.caption, narration: sc.narration, audio: audios[i] })),
           title: plan.title || text,
           cta: plan.cta || '',
           music: plan.music || 'upbeat',
+          style: vStyle,
           onProgress: (p) => patch({ note: `🎬 Montando o vídeo… ${Math.round(p * 100)}% (deixe esta tela aberta)` }),
         });
         liveVideos.current.add(vid.url);
-        const roteiro = plan.scenes.map((sc: any, i: number) => `${i + 1}. ${sc.caption}`).join('\n');
+        const roteiro = plan.scenes.map((sc: any, i: number) => `${i + 1}. ${sc.narration}`).join('\n');
+        const semVoz = audios.some(Boolean) ? '' : '\n\n_Sem narração: configure a chave da Speko (SPEKO_API_KEY) para usar a Voz 4._';
         patch({
           video: vid.url,
           videoExt: vid.ext,
           image: images[0],
           note: undefined,
-          content: `**${plan.title || 'Seu vídeo'}**\n\n${roteiro}\n\n👉 ${plan.cta || ''}`,
+          content: `**${plan.title || 'Seu vídeo'}** · ${Math.round(vid.duration)}s\n\n${roteiro}\n\n👉 ${plan.cta || ''}${semVoz}`,
         });
       } else if (isImageJob) {
         const res = await apiFetch('/api/image', { prompt: text, formato: imageFormat, image: image || undefined }, controller.signal);
@@ -842,6 +881,21 @@ export default function Home() {
                   </button>
                 </span>
               )}
+              {mode === 'video' &&
+                ([
+                  ['anuncio', '🏠 Anúncio'],
+                  ['terror', '👻 Terror Blox'],
+                  ['biblia', '📖 Bíblia épica'],
+                  ['motivacional', '💡 Motivação'],
+                ] as const).map(([v, label]) => (
+                  <button
+                    key={v}
+                    onClick={() => setVideoStyle(v)}
+                    className={`text-xs rounded-full px-3 py-1 border ${videoStyle === v ? 'bg-[#0D7377] text-white border-[#0D7377]' : 'border-gray-300 text-gray-600'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
               {mode === 'imagem' &&
                 (['quadrado', 'vertical', 'horizontal'] as const).map((f) => (
                   <button
