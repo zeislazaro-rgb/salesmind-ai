@@ -54,8 +54,10 @@ const TOOLS: Tool[] = [
     template: 'Crie um anúncio para este imóvel:\nTipo: [casa/apartamento/terreno]\nBairro e cidade: [ ]\nQuartos/suítes: [ ]  Vagas: [ ]  Área: [ ] m²\nValor: R$ [ ] (venda/locação)\nDiferenciais: [ ]' },
   { id: 'imagem', icon: '🎨', title: 'Criar imagem', desc: 'Arte, foto ilustrativa, post',
     template: '' },
-  { id: 'app', icon: '🎮', title: 'Criar app ou jogo', desc: 'Jogos, calculadoras, sites',
-    template: 'Crie um [jogo / app / site] de [tema]. Quero que tenha: [ ]' },
+  { id: 'game', icon: '🎮', title: 'Criar jogo', desc: '2D, 3D e física, para celular',
+    template: 'Crie um jogo [3D / 2D] estilo [ex.: Subway Surfers, Flappy Bird, Mario] sobre [tema]. Quero: [ ]' },
+  { id: 'app', icon: '🧩', title: 'Criar app ou site', desc: 'Calculadoras, ferramentas, sites',
+    template: 'Crie um [app / site / ferramenta] de [tema]. Quero que tenha: [ ]' },
   { id: 'video', icon: '🎥', title: 'Criar vídeo', desc: 'Narração, legenda e trilha',
     template: 'Vídeo de [assunto, ex.: casa 3 quartos com piscina] para Reels. Mostrar: [ ]' },
   { id: 'foto', icon: '📷', title: 'Analisar foto', desc: 'Descreve e melhora fotos',
@@ -464,11 +466,11 @@ export default function Home() {
     // "gera uma imagem de..." vira criação de imagem; com foto anexada, vira edição a partir da foto.
     if (!opts?.regenerate && ['', 'imagem', 'foto'].includes(usedMode) && isImageRequest(text)) usedMode = 'imagem';
     else if (!opts?.regenerate && !usedMode && !image && VIDEO_INTENT.test(text) && !NOT_VIDEO.test(text)) usedMode = 'video';
-    else if (!opts?.regenerate && !usedMode && !image && APP_INTENT.test(text)) usedMode = 'app';
+    else if (!opts?.regenerate && !usedMode && !image && APP_INTENT.test(text)) usedMode = /jogo|game|joguinho/i.test(text) ? 'game' : 'app';
     // Pedido de ajuste depois de um app criado continua no modo app.
     if (!opts?.regenerate && !usedMode && !image && history.some((m) => m.role === 'assistant' && extractHtml(m.content)?.complete)) {
       const lastA = [...history].reverse().find((m) => m.role === 'assistant');
-      if (lastA && extractHtml(lastA.content)) usedMode = 'app';
+      if (lastA && extractHtml(lastA.content)) usedMode = /three|phaser|matter|requestAnimationFrame/i.test(lastA.content) ? 'game' : 'app';
     }
 
     if (opts?.regenerate) {
@@ -499,7 +501,7 @@ export default function Home() {
     }
 
     const replyId = uid();
-    const useWeb = !image && !['app', 'imagem', 'video', 'planilha'].includes(usedMode) && (web || WEB_INTENT.test(text));
+    const useWeb = !image && !['app', 'game', 'imagem', 'video', 'planilha'].includes(usedMode) && (web || WEB_INTENT.test(text));
     const isImageJob = usedMode === 'imagem';
     const isVideoJob = usedMode === 'video';
     const placeholder: Message = { id: replyId, role: 'assistant', content: '', kind: isImageJob ? 'image' : isVideoJob ? 'video' : 'text' };

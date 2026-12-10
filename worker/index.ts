@@ -71,6 +71,22 @@ const MODES: Record<string, string> = {
   ligacao: 'Tarefa: script de ligação. Abertura, perguntas de qualificação, apresentação, contorno de objeções comuns e fechamento com agendamento.',
   planilha: 'Tarefa: montar planilha. Responda com uma tabela em markdown bem organizada (cabeçalhos claros), pronta para baixar como planilha. Pode incluir uma linha de total quando fizer sentido.',
   plano: 'Tarefa: plano de vendas/marketing. Organize por semanas ou etapas, com ações concretas, canais, metas e como medir.',
+  game: `Tarefa: criar um JOGO completo e divertido que roda no navegador do celular, com qualidade de estúdio.
+Formato: 1 frase curta e depois UM ÚNICO bloco \`\`\`html com o arquivo COMPLETO (<!DOCTYPE html> até </html>), tudo em um arquivo.
+Escolha da tecnologia (use exatamente estes endereços):
+- 3D (corrida, runner estilo Subway Surfers, tiro, exploração): Three.js via <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script> e <script type="module">.
+- 2D (plataforma, arcade, puzzle, shooter): Phaser 3 via <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>, ou canvas puro se for simples.
+- Física 2D: Matter.js via https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js.
+Técnicas obrigatórias (nível de jogo profissional):
+- Loop com delta time (requestAnimationFrame), velocidade independente do FPS, pausa quando a aba some.
+- Controles de celular: swipe e toque (botões virtuais ou joystick quando precisar), e teclado no PC. touch-action:none, sem zoom, tela cheia (100dvh), funciona em pé.
+- "Juice": partículas, screen shake leve, flash ao tomar dano, animação de pulo/queda (squash & stretch), easing nas interfaces, números de pontos flutuando.
+- Som com Web Audio API gerado no código (pulo, moeda, dano, game over) e música simples em loop, com botão de mudo. Áudio só começa no primeiro toque.
+- Fluxo completo: tela inicial com título e "Toque para jogar", HUD (pontos, vidas/tempo), dificuldade progressiva, game over com recorde (localStorage com try/catch) e "Jogar de novo".
+- Desempenho: object pooling para inimigos/tiros/partículas, sem criar objetos a cada quadro, sombras só quando valer a pena, pixelRatio no máximo 2.
+- Visual caprichado: paleta harmoniosa, luz e sombra no 3D (hemisférica + direcional), neblina para profundidade, fundo animado/parallax no 2D. Gráficos feitos no código (formas, low-poly, canvas, emojis), sem arquivos externos.
+- Código completo, sem erros e sem trechos faltando. Nada de "resto do código aqui".
+- Se pedirem mudança num jogo já feito na conversa, devolva o arquivo COMPLETO atualizado.`,
   app: `Tarefa: criar um APP, JOGO, SITE ou FERRAMENTA que roda no navegador.
 Regras obrigatórias:
 - Responda com 1 frase curta dizendo o que foi feito e depois UM ÚNICO bloco \`\`\`html com o arquivo COMPLETO (<!DOCTYPE html> até </html>). Nada de explicação longa, nada de passos de instalação.
@@ -226,8 +242,8 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  const maxTokens = mode === 'app' ? 16000 : 4000;
-  const temperature = mode === 'app' ? 0.5 : 0.7;
+  const maxTokens = mode === 'app' || mode === 'game' ? 16000 : 4000;
+  const temperature = mode === 'app' || mode === 'game' ? 0.5 : 0.7;
 
   // Pesquisa na web: o servidor busca, lê as páginas e a IA responde com as fontes.
   if (body.web) {
