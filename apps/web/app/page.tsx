@@ -518,7 +518,43 @@ export default function Home() {
         if (/terror|medo|assombr|creepy|lenda|fantasma|blox/i.test(text)) vStyle = 'terror';
         else if (/b[íi]bli|jesus|davi|mois[ée]s|profeta|deus/i.test(text)) vStyle = 'biblia';
         else if (/motiva|reflex|disciplina|sucesso/i.test(text)) vStyle = 'motivacional';
-        patch({ note: '📝 Escrevendo o roteiro…' });
+        patch({ note: vStyle === 'terror' ? '📝 Escrevendo e dirigindo o episódio 3D…' : '📝 Escrevendo o roteiro…' });
+        if (vStyle === 'terror') {
+          // Motor Blox: animação 3D de blocos dirigida pela IA
+          const pr3 = await apiFetch('/api/video-plan', { prompt: text, style: 'terror', engine: '3d' }, controller.signal);
+          const plan3 = await pr3.json();
+          if (!pr3.ok || !plan3.scenes) throw new Error(errorText(plan3, 'Não consegui criar o roteiro'));
+          const n3 = plan3.scenes.length;
+          let done3 = 0;
+          let voiceOff3 = false;
+          for (let i = 0; i < n3; i++) {
+            patch({ note: `🎙️ Narração ${done3}/${n3}` });
+            if (voiceOff3) break;
+            try {
+              const tr = await apiFetch('/api/tts', { text: plan3.scenes[i].narration, style: 'terror' }, controller.signal);
+              const td = await tr.json();
+              if (tr.ok && td.audio) plan3.scenes[i].audio = td.audio;
+              else if (tr.status === 400) voiceOff3 = true;
+            } catch (e: any) {
+              if (e?.name === 'AbortError') throw e;
+            }
+            done3++;
+          }
+          patch({ note: '🎬 Animando em 3D… deixe esta tela aberta' });
+          const { renderBloxVideo } = await import('./blox/render');
+          const vid3 = await renderBloxVideo(plan3, 'terror', (p) =>
+            patch({ note: `🎬 Animando em 3D… ${Math.round(p * 100)}% (deixe esta tela aberta)` }),
+          );
+          liveVideos.current.add(vid3.url);
+          const roteiro3 = plan3.scenes.map((sc: any, i: number) => `${i + 1}. ${sc.narration}`).join('\n');
+          patch({
+            video: vid3.url,
+            videoExt: vid3.ext,
+            note: undefined,
+            content: `**${plan3.title || 'Episódio'}** · ${Math.round(vid3.duration)}s · Motor Blox 3D\n\n${roteiro3}\n\n👉 ${plan3.cta || ''}${plan3.scenes.some((s: any) => s.audio) ? '' : '\n\n_Sem narração: configure SPEKO_API_KEY para usar a Voz 4._'}`,
+          });
+          return;
+        }
         const pr = await apiFetch('/api/video-plan', { prompt: text, style: vStyle }, controller.signal);
         const plan = await pr.json();
         if (!pr.ok || !plan.scenes) throw new Error(errorText(plan, 'Não consegui criar o roteiro'));
@@ -885,7 +921,7 @@ export default function Home() {
               {mode === 'video' &&
                 ([
                   ['anuncio', '🏠 Anúncio'],
-                  ['terror', '👻 Terror Blox'],
+                  ['terror', '👻 Terror Blox 3D'],
                   ['biblia', '📖 Bíblia épica'],
                   ['motivacional', '💡 Motivação'],
                 ] as const).map(([v, label]) => (

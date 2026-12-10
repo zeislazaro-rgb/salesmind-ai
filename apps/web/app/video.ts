@@ -25,7 +25,7 @@ const H = 1920;
 const FPS = 30;
 const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 
-const LOOK: Record<VideoStyle, { filter: string; accent: string; capColor: string; vignette: number; grain: number; end: [string, string] }> = {
+export const LOOK: Record<VideoStyle, { filter: string; accent: string; capColor: string; vignette: number; grain: number; end: [string, string] }> = {
   anuncio: { filter: 'contrast(1.05) saturate(1.1)', accent: '#5EEAD4', capColor: '#ffffff', vignette: 0.35, grain: 0, end: ['#062F31', '#0D7377'] },
   terror: { filter: 'contrast(1.25) saturate(0.55) brightness(0.8)', accent: '#E11D2E', capColor: '#F5F5F5', vignette: 0.85, grain: 0.09, end: ['#050505', '#2a0306'] },
   biblia: { filter: 'contrast(1.12) saturate(0.95) sepia(0.18)', accent: '#F5C451', capColor: '#FFF7E0', vignette: 0.6, grain: 0.04, end: ['#1a1206', '#4a3410'] },
@@ -41,7 +41,7 @@ function loadImage(src: string) {
   });
 }
 
-function pickMime() {
+export function pickMime() {
   const types = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
   for (const t of types) if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t)) return t;
   return '';
@@ -50,7 +50,7 @@ function pickMime() {
 const clamp = (t: number) => (t < 0 ? 0 : t > 1 ? 1 : t);
 const ease = (t: number) => 1 - Math.pow(1 - clamp(t), 3);
 
-function drawCover(ctx: CanvasRenderingContext2D, img: HTMLImageElement, zoom: number, panX: number, panY: number) {
+function drawCover(ctx: CanvasRenderingContext2D, img: HTMLImageElement | HTMLCanvasElement, zoom: number, panX: number, panY: number) {
   const s = Math.max(W / img.width, H / img.height) * zoom;
   const w = img.width * s;
   const h = img.height * s;
@@ -83,7 +83,7 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
 }
 
 // Título grande da cena
-function drawCaption(ctx: CanvasRenderingContext2D, text: string, t: number, style: VideoStyle) {
+export function drawCaption(ctx: CanvasRenderingContext2D, text: string, t: number, style: VideoStyle) {
   if (!text) return;
   const look = LOOK[style];
   const a = ease(t / 0.4);
@@ -110,7 +110,7 @@ function drawCaption(ctx: CanvasRenderingContext2D, text: string, t: number, sty
 }
 
 // Legenda da fala, palavra por palavra, sincronizada com a narração
-function drawSubtitle(ctx: CanvasRenderingContext2D, narration: string, progress: number, style: VideoStyle) {
+export function drawSubtitle(ctx: CanvasRenderingContext2D, narration: string, progress: number, style: VideoStyle) {
   const words = narration.split(/\s+/).filter(Boolean);
   if (!words.length) return;
   const look = LOOK[style];
@@ -146,7 +146,7 @@ function drawSubtitle(ctx: CanvasRenderingContext2D, narration: string, progress
   ctx.restore();
 }
 
-function drawEnd(ctx: CanvasRenderingContext2D, input: VideoInput, t: number, bg?: HTMLImageElement) {
+export function drawEnd(ctx: CanvasRenderingContext2D, input: Pick<VideoInput, "style" | "title" | "cta">, t: number, bg?: HTMLImageElement | HTMLCanvasElement) {
   const look = LOOK[input.style];
   const g = ctx.createLinearGradient(0, 0, 0, H);
   g.addColorStop(0, look.end[0]);
@@ -190,7 +190,7 @@ function noiseBuffer(ac: AudioContext, sec: number) {
   return buf;
 }
 
-function scheduleMusic(ac: AudioContext, out: AudioNode, style: VideoStyle, music: string, dur: number, cuts: number[], hasVoice: boolean) {
+export function scheduleMusic(ac: AudioContext, out: AudioNode, style: VideoStyle, music: string, dur: number, cuts: number[], hasVoice: boolean) {
   const t0 = ac.currentTime + 0.05;
   const master = ac.createGain();
   const vol = hasVoice ? 0.22 : 0.5;
@@ -352,7 +352,7 @@ function scheduleMusic(ac: AudioContext, out: AudioNode, style: VideoStyle, musi
   }
 }
 
-async function decodeAudio(ac: AudioContext, dataUrl?: string) {
+export async function decodeAudio(ac: AudioContext, dataUrl?: string) {
   if (!dataUrl) return null;
   try {
     const buf = await (await fetch(dataUrl)).arrayBuffer();
@@ -362,7 +362,7 @@ async function decodeAudio(ac: AudioContext, dataUrl?: string) {
   }
 }
 
-function makeGrain(size = 256) {
+export function makeGrain(size = 256) {
   const c = document.createElement('canvas');
   c.width = c.height = size;
   const g = c.getContext('2d')!;

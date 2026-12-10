@@ -1031,6 +1031,37 @@ async function handleTTS(request: Request, env: Env) {
 }
 
 // ───────────────────────── Roteiro de vídeo (cenas) ─────────────────────────
+// Roteiro para o Motor Blox (animação 3D de blocos)
+const BLOX_GUIDE = `Cenários (world) e seus pontos (use os nomes):
+- quarto: cama, na_cama, porta, janela, armario, centro, canto
+- corredor (escola/hospital à noite): inicio, meio, fim, porta_esq, porta_dir, longe
+- rua (rua de bairro à noite): casa, calcada, poste, meio, esquina, longe
+- floresta: clareira, trilha, arvore, cabana, longe, mata
+- sala: sofa, tv, porta, janela, centro, canto
+Elenco (cast): pessoas {"id","skin","shirt","pants","hair":"curto|longo|bone","hairColor","child":true|false} e monstros {"id","kind":"sombra|demonio|boneca|fantasma|palhaco|mascarado|vizinho"}.
+Ações: parado, andar, correr, fugir, aproximar (lento, para monstros), falar, assustado, olhar_tras, sentar, deitar, apontar, esconder, tremer, encarar, aparecer, sumir. Para andar/correr/fugir/aproximar use "to" com outro ponto.
+Rostos (face): neutral, smile, scared, wide, sad, closed, creepy, blank.
+Câmera (camera.shot): aberto, medio, close, detalhe, ombro, baixo, cima, aproximar, orbita, seguir, pov; "on" = id de quem a câmera mostra.
+Efeitos (fx): piscar (luz falhando), apagar, vermelho, tremer, susto, lanterna (só na floresta).`;
+
+async function bloxPlan(env: Env, idea: string, scenes: number) {
+  const instr: Msg[] = [
+    {
+      role: 'system',
+      content: `Você é roteirista e diretor do canal "Terror Blox - BR": micro-histórias de TERROR PSICOLÓGICO narradas, animadas em 3D com personagens de blocos (estilo Roblox).
+Estrutura: gancho assustador nos 3 primeiros segundos, tensão crescendo cena a cena, um detalhe ou regra estranha, reviravolta perturbadora e frase final arrepiante. Nada de gore. Frases curtas de narração, com suspense.
+Você dirige as cenas usando SOMENTE os recursos do motor abaixo.
+${BLOX_GUIDE}
+Regras de direção: varie os planos (aberto para situar, close para emoção, ombro/pov para tensão, aproximar para revelações). Use "susto" só em 1 ou 2 cenas de revelação. O monstro aparece pouco no começo e mais perto no fim. Use no máximo 3 cenários no episódio. Mantenha o mesmo elenco.
+Crie ${scenes} cenas. Responda SOMENTE com JSON válido, sem nada antes ou depois:
+{"title":"título curto","music":"epic","cta":"chamada final curta","cast":[{"id":"heroi","skin":"#f5c88a","shirt":"#2f5fd0","pants":"#2a3040","hair":"curto","hairColor":"#3a2416"},{"id":"monstro","kind":"sombra"}],
+"scenes":[{"world":"quarto","caption":"no máximo 5 palavras","narration":"fala do narrador, 1 ou 2 frases, 10 a 22 palavras","characters":[{"id":"heroi","at":"cama","action":"deitar","face":"scared"}],"camera":{"shot":"aberto","on":"heroi"},"fx":["piscar"]}]}`,
+    },
+    { role: 'user', content: idea },
+  ];
+  return instr;
+}
+
 async function handleVideoPlan(request: Request, env: Env) {
   const b = await readJson(request);
   const idea = String(b.prompt || '').trim().slice(0, 3000);
@@ -1055,6 +1086,8 @@ No image_prompt descreva só a AÇÃO e o CENÁRIO da cena (o estilo visual e o 
     },
     { role: 'user', content: idea },
   ];
+  const is3d = b.engine === '3d';
+  if (is3d) instr.splice(0, instr.length, ...(await bloxPlan(env, idea, Math.max(6, Math.min(14, Number(b.scenes) || 10)))));
   let raw = '';
   const models = env.NVIDIA_API_KEY ? [env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, 'deepseek-ai/deepseek-v4.1-flash'] : [];
   for (const m of models) {
@@ -1077,6 +1110,18 @@ No image_prompt descreva só a AÇÃO e o CENÁRIO da cena (o estilo visual e o 
     const plan = JSON.parse(match ? match[0] : raw);
     if (!Array.isArray(plan.scenes) || !plan.scenes.length) throw new Error('sem cenas');
     plan.character = String(plan.character || '').slice(0, 400);
+    if (is3d) {
+      plan.cast = Array.isArray(plan.cast) ? plan.cast.slice(0, 5) : [];
+      plan.scenes = plan.scenes.slice(0, 14).map((sc: any) => ({
+        world: String(sc.world || 'quarto'),
+        caption: String(sc.caption || '').slice(0, 60),
+        narration: String(sc.narration || '').slice(0, 400),
+        characters: Array.isArray(sc.characters) ? sc.characters.slice(0, 4) : [],
+        camera: sc.camera && typeof sc.camera === 'object' ? sc.camera : { shot: 'medio' },
+        fx: Array.isArray(sc.fx) ? sc.fx.map(String).slice(0, 4) : [],
+      }));
+      return json(plan);
+    }
     plan.scenes = plan.scenes.slice(0, 14).map((sc: any) => ({
       caption: String(sc.caption || '').slice(0, 80),
       narration: String(sc.narration || sc.caption || '').slice(0, 400),
