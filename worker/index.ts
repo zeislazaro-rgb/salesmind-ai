@@ -28,8 +28,12 @@ const NVIDIA_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const NVIDIA_GENAI_URL = 'https://ai.api.nvidia.com/v1/genai/';
 const DEFAULT_TEXT_MODEL = 'deepseek-ai/deepseek-v4.1-flash';
 const SMART_TEXT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b'; // "Pensar mais"
+// Modelos de texto, do mais forte para o mais leve. Se um demorar ou falhar, passa para o próximo.
+const TEXT_MODELS = ['deepseek-ai/deepseek-v4-pro-0813', 'nvidia/nemotron-3-ultra-550b-a55b', 'deepseek-ai/deepseek-v4.1-flash'];
+const SMART_MODELS = ['moonshotai/kimi-k3.1-pro', 'deepseek-ai/deepseek-v4-pro-0813', 'nvidia/nemotron-3-ultra-550b-a55b', 'deepseek-ai/deepseek-v4.1-flash'];
 // Modelos testados em ordem: se um falhar, tenta o próximo.
 const VISION_MODELS = [
+  'deepseek-ai/deepseek-v4.1-flash',
   'nvidia/nemotron-nano-12b-v2-vl',
   'meta/llama-4-maverick-17b-128e-instruct',
   'meta/llama-3.2-90b-vision-instruct',
@@ -197,20 +201,25 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
   }
 
   if (env.NVIDIA_API_KEY) {
-    const models = body.smart
-      ? [SMART_TEXT_MODEL, env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL]
-      : [env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL];
+    const models = [env.NVIDIA_MODEL, ...(body.smart ? SMART_MODELS : TEXT_MODELS)].filter(
+      (m, i, a): m is string => !!m && a.indexOf(m) === i,
+    );
     for (const model of models) {
+      // Se o modelo não começar a responder em 30s, desiste dele e tenta o próximo.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 30000);
       try {
         const res = await fetch(NVIDIA_CHAT_URL, {
           method: 'POST',
           headers: nvidiaHeaders(env, true),
           body: JSON.stringify({ model, messages, max_tokens: 4000, temperature: 0.7, stream: true }),
-          signal: AbortSignal.timeout(120000),
+          signal: ctrl.signal,
         });
+        clearTimeout(timer);
         if (res.ok && res.body) return textStreamResponse(sseToText(res.body), `nvidia:${model}`);
         console.error('NVIDIA chat falhou:', model, res.status, (await res.text()).slice(0, 300));
       } catch (e) {
+        clearTimeout(timer);
         console.error('NVIDIA chat erro:', model, e);
       }
     }
@@ -410,8 +419,7 @@ async function handleDiag(env: Env) {
   const ping: Msg[] = [{ role: 'user', content: 'Responda só: ok' }];
   if (!env.NVIDIA_API_KEY) results.push({ item: 'Chave NVIDIA', ok: false, detail: 'NVIDIA_API_KEY não configurada', ms: 0 });
   else {
-    await run(`Texto: ${env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL}`, () => nvidiaChat(env, env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, ping, 20));
-    await run(`Pensar mais: ${SMART_TEXT_MODEL}`, () => nvidiaChat(env, SMART_TEXT_MODEL, ping, 400));
+    for (const m of SMART_MODELS) await run(`Texto: ${m}`, () => nvidiaChat(env, m, ping, 600));
     for (const m of VISION_MODELS) {
       await run(`Visão: ${m}`, () =>
         nvidiaChat(env, m, [{ role: 'user', content: [{ type: 'image_url', image_url: { url: tiny } }, { type: 'text', text: 'Qual a cor? Uma palavra.' }] }], 20),
@@ -663,7 +671,7 @@ export default {
         status: 'ok',
         service: 'salesmind-api',
         nvidia: Boolean(env.NVIDIA_API_KEY),
-        textModel: env.NVIDIA_API_KEY ? `nvidia:${env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL}` : CF_TEXT_MODEL,
+        textModel: env.NVIDIA_API_KEY ? `nvidia:${env.NVIDIA_MODEL || TEXT_MODELS[0]}` : CF_TEXT_MODEL,
         timestamp: new Date().toISOString(),
       });
     }
