@@ -510,20 +510,30 @@ async function callGenAI(env: Env, model: string, payload: Record<string, unknow
   return { image: b64.startsWith('data:') ? b64 : `data:image/jpeg;base64,${b64}`, model: `nvidia:${model}` };
 }
 
-function genPayload(model: string, prompt: string, w: number, h: number) {
-  if (model.includes('schnell')) return { prompt, width: w, height: h, steps: 4, seed: 0 };
-  if (model.includes('flux.1-dev')) return { prompt, width: w, height: h, steps: 30, cfg_scale: 3.5, mode: 'base', seed: 0 };
-  return { prompt, width: w, height: h, seed: 0 };
+function genPayload(model: string, prompt: string, w: number, h: number, seed = 0) {
+  if (model.includes('schnell')) return { prompt, width: w, height: h, steps: 4, seed };
+  if (model.includes('flux.1-dev')) return { prompt, width: w, height: h, steps: 40, cfg_scale: 4, mode: 'base', seed };
+  return { prompt, width: w, height: h, seed };
 }
 
-async function generateImage(env: Env, prompt: string, w: number, h: number, errors: string[]): Promise<ImgResult | null> {
+// Estilo travado: vai na FRENTE de todo prompt de cena, para todas as imagens do vídeo saírem iguais.
+const STYLE_LOCK: Record<string, string> = {
+  terror:
+    'Roblox game screenshot style, 3D render of blocky Roblox avatar characters with yellow cube heads, simple drawn black eyes and mouth, rectangular block body and limbs, plastic toy look, low-poly blocky voxel environment, dark horror night, fog, dim eerie lighting, Unreal-style cinematic render.',
+  biblia: 'Epic biblical cinematic digital painting, dramatic god rays, ancient Middle East, volumetric light, realistic.',
+  motivacional: 'Cinematic moody film photography, dramatic light, shallow depth of field, 35mm.',
+  anuncio: 'Professional real estate photography, cinematic, golden hour, wide angle, sharp, high detail.',
+};
+const NO_TEXT = ' Absolutely no text, no letters, no words, no logos, no user interface, no watermark, no captions.';
+
+async function generateImage(env: Env, prompt: string, w: number, h: number, errors: string[], seed = 0): Promise<ImgResult | null> {
   if (env.NVIDIA_API_KEY) {
     const models = [env.NVIDIA_IMAGE_MODEL, ...IMAGE_MODELS].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
     const sizes: [number, number][] = w === 1024 && h === 1024 ? [[1024, 1024]] : [[w, h], [1024, 1024]];
     for (const model of models) {
       for (const [sw, sh] of sizes) {
         try {
-          return await callGenAI(env, model, genPayload(model, prompt, sw, sh));
+          return await callGenAI(env, model, genPayload(model, prompt, sw, sh, seed));
         } catch (e: any) {
           if (e instanceof Filtered) throw e;
           errors.push(String(e?.message || e));
@@ -600,8 +610,15 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
       }
     } else {
       // raw: o roteiro de vídeo já manda o prompt pronto em inglês.
-      const englishPrompt = body.raw ? prompt : await buildImagePrompt(env, prompt);
-      const r = await generateImage(env, englishPrompt, w, h, errors);
+      // raw: cena de vídeo; o estilo e o personagem vão travados na frente do prompt.
+      let englishPrompt = body.raw ? prompt : await buildImagePrompt(env, prompt);
+      if (body.raw) {
+        const lock = STYLE_LOCK[body.style] || '';
+        const ch = body.character ? ` Main character (identical in every scene): ${String(body.character).slice(0, 400)}.` : '';
+        englishPrompt = `${lock}${ch} Scene: ${prompt}.${NO_TEXT}`;
+      }
+      const seed = Number.isInteger(body.seed) && body.seed > 0 && body.seed < 4294967296 ? body.seed : 0;
+      const r = await generateImage(env, englishPrompt, w, h, errors, seed);
       if (r) return json({ ...r, prompt: englishPrompt });
     }
   } catch (e) {
@@ -1032,8 +1049,9 @@ async function handleVideoPlan(request: Request, env: Env) {
       content: `${STYLE_BRIEF[style]}
 Crie um vídeo vertical de ${scenes} cenas.
 Responda SOMENTE com JSON válido, sem texto antes ou depois, neste formato:
-{"title":"título curto","music":"upbeat|calm|epic|lofi","cta":"chamada final curta","scenes":[{"caption":"texto grande na tela, no máximo 5 palavras","narration":"fala do narrador para esta cena em português do Brasil, 1 ou 2 frases, 12 a 24 palavras","image_prompt":"English prompt for a vertical 9:16 image of this scene, detailed composition, lighting, camera, no text, no watermark"}]}
-A narração das cenas, lida em sequência, forma um texto corrido e coerente.`,
+{"title":"título curto","music":"upbeat|calm|epic|lofi","cta":"chamada final curta","character":"English visual description of the main character, the same in every scene: body, clothes with exact colors, hair/head, accessories (empty if there is no main character)","scenes":[{"caption":"texto grande na tela, no máximo 5 palavras","narration":"fala do narrador para esta cena em português do Brasil, 1 ou 2 frases, 12 a 24 palavras","image_prompt":"English prompt for a vertical 9:16 image of this scene, detailed composition, lighting, camera, no text, no watermark"}]}
+A narração das cenas, lida em sequência, forma um texto corrido e coerente.
+No image_prompt descreva só a AÇÃO e o CENÁRIO da cena (o estilo visual e o personagem são acrescentados automaticamente). Nunca peça texto, telas com escrita, mensagens ou letras na imagem.`,
     },
     { role: 'user', content: idea },
   ];
@@ -1058,6 +1076,7 @@ A narração das cenas, lida em sequência, forma um texto corrido e coerente.`,
   try {
     const plan = JSON.parse(match ? match[0] : raw);
     if (!Array.isArray(plan.scenes) || !plan.scenes.length) throw new Error('sem cenas');
+    plan.character = String(plan.character || '').slice(0, 400);
     plan.scenes = plan.scenes.slice(0, 14).map((sc: any) => ({
       caption: String(sc.caption || '').slice(0, 80),
       narration: String(sc.narration || sc.caption || '').slice(0, 400),

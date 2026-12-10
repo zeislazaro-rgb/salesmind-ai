@@ -523,6 +523,7 @@ export default function Home() {
         const plan = await pr.json();
         if (!pr.ok || !plan.scenes) throw new Error(errorText(plan, 'Não consegui criar o roteiro'));
         const n = plan.scenes.length;
+        const seed = Math.floor(Math.random() * 4_000_000_000) + 1; // mesma semente: cenas mais parecidas entre si
         const images: string[] = new Array(n);
         const audios: (string | undefined)[] = new Array(n);
         let doneImgs = 0;
@@ -552,7 +553,7 @@ export default function Home() {
         const worker = async () => {
           while (next < n) {
             const i = next++;
-            const ir = await apiFetch('/api/image', { prompt: plan.scenes[i].image_prompt, formato: 'vertical', raw: true }, controller.signal);
+            const ir = await apiFetch('/api/image', { prompt: plan.scenes[i].image_prompt, formato: 'vertical', raw: true, style: vStyle, character: plan.character, seed }, controller.signal);
             const idata = await ir.json();
             if (!ir.ok || !idata.image) throw new Error(errorText(idata, `Não consegui criar a cena ${i + 1}`));
             images[i] = idata.image;
