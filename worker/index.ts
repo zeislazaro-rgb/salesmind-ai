@@ -66,6 +66,16 @@ const MODES: Record<string, string> = {
   ligacao: 'Tarefa: script de ligação. Abertura, perguntas de qualificação, apresentação, contorno de objeções comuns e fechamento com agendamento.',
   planilha: 'Tarefa: montar planilha. Responda com uma tabela em markdown bem organizada (cabeçalhos claros), pronta para baixar como planilha. Pode incluir uma linha de total quando fizer sentido.',
   plano: 'Tarefa: plano de vendas/marketing. Organize por semanas ou etapas, com ações concretas, canais, metas e como medir.',
+  app: `Tarefa: criar um APP, JOGO, SITE ou FERRAMENTA que roda no navegador.
+Regras obrigatórias:
+- Responda com 1 frase curta dizendo o que foi feito e depois UM ÚNICO bloco \`\`\`html com o arquivo COMPLETO (<!DOCTYPE html> até </html>). Nada de explicação longa, nada de passos de instalação.
+- Tudo em um arquivo só: CSS em <style>, JS em <script>. Pode usar bibliotecas só de https://cdn.jsdelivr.net ou https://cdnjs.cloudflare.com (ex.: Three.js, Phaser, Chart.js). Imagens: desenhe com CSS/SVG/canvas ou emojis; nada de arquivos locais.
+- Primeiro para celular: <meta name="viewport" content="width=device-width, initial-scale=1">, botões grandes, jogos com controle por toque (e teclado também). Use a tela inteira (100dvh) em jogos.
+- Visual caprichado e moderno: paleta bonita, sombras, cantos arredondados, animações suaves, tipografia boa. Nada de visual de exemplo genérico.
+- Jogos: tela de início, pontuação, recorde salvo em localStorage (com try/catch), dificuldade que aumenta, tela de fim com "Jogar de novo", som com Web Audio API (bipes simples).
+- Apps: funcionais de verdade, dados salvos em localStorage (com try/catch), textos em português do Brasil.
+- Código sem erros e sem partes faltando: nunca escreva "resto do código aqui".
+- Se o usuário pedir uma mudança num app/jogo já criado na conversa, devolva o arquivo COMPLETO atualizado, mantendo o que já existia.`,
   foto: 'Tarefa: analisar a foto enviada. Descreva o que aparece de forma vendedora, aponte os pontos fortes e sugira melhorias (luz, ângulo, organização). Se for um imóvel, escreva também uma descrição pronta para anúncio.',
 };
 
@@ -160,6 +170,7 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     mode?: string;
     image?: string;
     smart?: boolean;
+    skill?: string;
     history?: { role?: string; content?: string }[];
   };
   try {
@@ -171,16 +182,24 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
   const message = (body.message || '').toString().trim();
   const image = typeof body.image === 'string' && body.image.startsWith('data:image/') ? body.image : '';
   if (!message && !image) return json({ error: 'Escreva uma mensagem ou envie uma foto' }, 400);
-  if (message.length > 8000) return json({ error: 'Mensagem muito longa (máx. 8000 caracteres)' }, 413);
+  if (message.length > 20000) return json({ error: 'Mensagem muito longa (máx. 8000 caracteres)' }, 413);
   if (image.length > 3_000_000) return json({ error: 'Foto muito grande' }, 413);
 
   const mode = body.mode && MODES[body.mode] ? body.mode : image ? 'foto' : '';
-  const system = BASE_PROMPT + (mode ? `\n\n${MODES[mode]}` : '');
+  let system = BASE_PROMPT + (mode ? `\n\n${MODES[mode]}` : '');
+  if (body.skill) {
+    const skill = (await getSkills(env)).find((x) => x.id === body.skill);
+    if (skill) system = `${BASE_PROMPT}\n\nFerramenta "${skill.name}". Siga estas instruções:\n${skill.instructions}`;
+  }
 
   const history = (Array.isArray(body.history) ? body.history : [])
     .filter((m) => (m?.role === 'user' || m?.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
     .slice(-12)
-    .map((m) => ({ role: m.role as string, content: (m.content as string).slice(0, 6000) }));
+    .map((m, i, arr) => ({
+      role: m.role as string,
+      // As 2 últimas mensagens vão inteiras (para editar o código de um app), as outras resumidas.
+      content: (m.content as string).slice(0, i >= arr.length - 2 ? 60000 : 6000),
+    }));
 
   const userContent: any = image
     ? [
@@ -213,7 +232,7 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
         const res = await fetch(NVIDIA_CHAT_URL, {
           method: 'POST',
           headers: nvidiaHeaders(env, true),
-          body: JSON.stringify({ model, messages, max_tokens: 4000, temperature: 0.7, stream: true }),
+          body: JSON.stringify({ model, messages, max_tokens: mode === 'app' ? 16000 : 4000, temperature: mode === 'app' ? 0.5 : 0.7, stream: true }),
           signal: ctrl.signal,
         });
         clearTimeout(timer);
@@ -375,7 +394,8 @@ async function handleImage(request: Request, env: Env): Promise<Response> {
         errors.push(`descrição: ${String(e?.message || e)}`);
       }
     } else {
-      const englishPrompt = await buildImagePrompt(env, prompt);
+      // raw: o roteiro de vídeo já manda o prompt pronto em inglês.
+      const englishPrompt = body.raw ? prompt : await buildImagePrompt(env, prompt);
       const r = await generateImage(env, englishPrompt, w, h, errors);
       if (r) return json({ ...r, prompt: englishPrompt });
     }
@@ -670,6 +690,117 @@ async function checkLimit(user: User, env: Env, kind: 'chat' | 'image') {
   return null;
 }
 
+// ───────────────────────── Skills (ferramentas criadas pelo administrador) ─────────────────────────
+interface Skill {
+  id: string;
+  name: string;
+  icon: string;
+  desc: string;
+  instructions: string;
+  template: string;
+}
+const getSkills = async (env: Env) => (await env.USERS.get<Skill[]>('skills', 'json')) || [];
+
+async function handleSkillSave(request: Request, env: Env) {
+  const b = await readJson(request);
+  const name = String(b.name || '').trim().slice(0, 40);
+  const instructions = String(b.instructions || '').trim().slice(0, 8000);
+  if (!name || !instructions) return json({ error: 'Preencha o nome e as instruções' }, 400);
+  const skills = await getSkills(env);
+  const skill: Skill = {
+    id: /^[a-f0-9]{8}$/.test(b.id) ? b.id : randomHex(4),
+    name,
+    icon: String(b.icon || '⚡').slice(0, 4),
+    desc: String(b.desc || '').slice(0, 60),
+    instructions,
+    template: String(b.template || '').slice(0, 2000),
+  };
+  const i = skills.findIndex((x) => x.id === skill.id);
+  if (i >= 0) skills[i] = skill;
+  else skills.push(skill);
+  await env.USERS.put('skills', JSON.stringify(skills));
+  return json({ ok: true, skill });
+}
+
+async function handleSkillDelete(request: Request, env: Env) {
+  const b = await readJson(request);
+  const skills = (await getSkills(env)).filter((x) => x.id !== b.id);
+  await env.USERS.put('skills', JSON.stringify(skills));
+  return json({ ok: true });
+}
+
+// ───────────────────────── Roteiro de vídeo (cenas) ─────────────────────────
+async function handleVideoPlan(request: Request, env: Env) {
+  const b = await readJson(request);
+  const idea = String(b.prompt || '').trim().slice(0, 3000);
+  if (!idea) return json({ error: 'Descreva o vídeo que você quer' }, 400);
+  const scenes = Math.max(3, Math.min(8, Number(b.scenes) || 5));
+  const instr: Msg[] = [
+    {
+      role: 'system',
+      content: `Você é roteirista de vídeos curtos verticais (Reels/TikTok) para vendas. Crie um vídeo de ${scenes} cenas.
+Responda SOMENTE com JSON válido, sem texto antes ou depois, neste formato:
+{"title":"título curto","music":"upbeat|calm|epic|lofi","cta":"chamada final curta","scenes":[{"caption":"texto na tela em português, no máximo 8 palavras, impactante","image_prompt":"English prompt for a photorealistic vertical 9:16 image of this scene, detailed lighting and camera, no text in the image"}]}
+A primeira cena é um gancho forte. A última fecha com a chamada para ação. Mantenha o mesmo estilo visual em todas as cenas.`,
+    },
+    { role: 'user', content: idea },
+  ];
+  let raw = '';
+  const models = env.NVIDIA_API_KEY ? [env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, 'deepseek-ai/deepseek-v4.1-flash'] : [];
+  for (const m of models) {
+    try {
+      raw = await nvidiaChat(env, m, instr, 3000, 0.7);
+      if (raw) break;
+    } catch {
+      /* próximo */
+    }
+  }
+  if (!raw) {
+    try {
+      raw = await workersAIChat(env, instr);
+    } catch (e: any) {
+      return json({ error: 'Não consegui criar o roteiro agora', details: String(e?.message || e) }, 500);
+    }
+  }
+  const match = raw.replace(/```(json)?/g, '').match(/\{[\s\S]*\}/);
+  try {
+    const plan = JSON.parse(match ? match[0] : raw);
+    if (!Array.isArray(plan.scenes) || !plan.scenes.length) throw new Error('sem cenas');
+    plan.scenes = plan.scenes.slice(0, 8).map((sc: any) => ({
+      caption: String(sc.caption || '').slice(0, 80),
+      image_prompt: String(sc.image_prompt || sc.caption || idea).slice(0, 800),
+    }));
+    return json(plan);
+  } catch {
+    return json({ error: 'A IA não devolveu um roteiro válido. Tente de novo.', details: raw.slice(0, 300) }, 502);
+  }
+}
+
+// ───────────────────────── Publicar app/jogo com link ─────────────────────────
+async function handlePublish(request: Request, env: Env, user: User) {
+  const b = await readJson(request);
+  const html = String(b.html || '');
+  if (!/<html[\s>]/i.test(html) || html.length > 2_000_000) return json({ error: 'Esse conteúdo não é um app válido' }, 400);
+  const title = String(b.title || 'App').slice(0, 80);
+  const id = randomHex(5);
+  await env.USERS.put(`pub:${id}`, JSON.stringify({ html, title, owner: user.email, createdAt: new Date().toISOString() }));
+  return json({ id, url: `/p/${id}` });
+}
+
+async function servePublished(id: string, env: Env) {
+  if (!/^[a-f0-9]{10}$/.test(id)) return new Response('Não encontrado', { status: 404 });
+  const data = await env.USERS.get<{ html: string }>(`pub:${id}`, 'json');
+  if (!data) return new Response('App não encontrado', { status: 404 });
+  return new Response(data.html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      // Roda isolado do SalesMind: não acessa login nem dados do app principal.
+      'Content-Security-Policy': 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock allow-downloads',
+      'Cache-Control': 'public, max-age=300',
+    },
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -685,6 +816,8 @@ export default {
       });
     }
 
+    if (path.startsWith('/p/')) return servePublished(path.slice(3).replace(/\/$/, ''), env);
+
     if (path.startsWith('/api/')) {
       if (request.method !== 'POST') return json({ error: 'Use POST' }, 405);
       if (path === '/api/auth/register') return handleRegister(request, env);
@@ -697,9 +830,14 @@ export default {
       if (path.startsWith('/api/admin/')) {
         if (!isAdmin(user, env)) return json({ error: 'Só o administrador pode fazer isso' }, 403);
         if (path === '/api/admin/diag') return handleDiag(env);
+        if (path === '/api/admin/skills/save') return handleSkillSave(request, env);
+        if (path === '/api/admin/skills/delete') return handleSkillDelete(request, env);
         return handleAdmin(path, request, env);
       }
       if (path === '/api/chat') return (await checkLimit(user, env, 'chat')) || handleChat(request, env);
+      if (path === '/api/skills') return json({ skills: await getSkills(env) });
+      if (path === '/api/publish') return handlePublish(request, env, user);
+      if (path === '/api/video-plan') return (await checkLimit(user, env, 'chat')) || handleVideoPlan(request, env);
       if (path === '/api/image') return (await checkLimit(user, env, 'image')) || handleImage(request, env);
       return json({ error: 'Rota não encontrada' }, 404);
     }

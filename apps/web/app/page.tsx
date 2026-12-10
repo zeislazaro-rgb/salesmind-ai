@@ -3,6 +3,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
+import { AppCard, extractHtml } from './AppPreview';
+import { renderVideo } from './video';
+import { SkillsPanel, type Skill } from './SkillsPanel';
 
 // ───────────────────────── Tipos ─────────────────────────
 interface Message {
@@ -10,7 +13,10 @@ interface Message {
   role: 'user' | 'assistant';
   content: string;
   image?: string; // foto enviada pelo usuário ou imagem criada pela IA
-  kind?: 'text' | 'image';
+  kind?: 'text' | 'image' | 'video';
+  video?: string;
+  videoExt?: string;
+  skill?: string;
   error?: boolean;
   mode?: string;
   note?: string;
@@ -48,6 +54,10 @@ const TOOLS: Tool[] = [
     template: 'Crie um anúncio para este imóvel:\nTipo: [casa/apartamento/terreno]\nBairro e cidade: [ ]\nQuartos/suítes: [ ]  Vagas: [ ]  Área: [ ] m²\nValor: R$ [ ] (venda/locação)\nDiferenciais: [ ]' },
   { id: 'imagem', icon: '🎨', title: 'Criar imagem', desc: 'Arte, foto ilustrativa, post',
     template: '' },
+  { id: 'app', icon: '🎮', title: 'Criar app ou jogo', desc: 'Jogos, calculadoras, sites',
+    template: 'Crie um [jogo / app / site] de [tema]. Quero que tenha: [ ]' },
+  { id: 'video', icon: '🎥', title: 'Criar vídeo', desc: 'Vertical, com música e legenda',
+    template: 'Vídeo de [assunto, ex.: casa 3 quartos com piscina] para Reels. Mostrar: [ ]' },
   { id: 'foto', icon: '📷', title: 'Analisar foto', desc: 'Descreve e melhora fotos',
     template: '' },
   { id: 'whatsapp', icon: '💬', title: 'Resposta de WhatsApp', desc: 'Respostas que levam à visita',
@@ -69,13 +79,17 @@ const TOOLS: Tool[] = [
   { id: 'plano', icon: '🗺️', title: 'Plano de vendas', desc: 'Metas e ações por semana',
     template: 'Monte um plano de vendas para [período] com meta de [ ]. Hoje eu uso: [canais].' },
 ];
-const toolById = (id?: string) => TOOLS.find((t) => t.id === id);
 
 // Pedido de imagem escrito no chat ("gera uma imagem de gato", "desenha um logo"...) vai direto para o gerador.
 const IMAGE_INTENT =
   /\b(gera|gere|gerar|gerá|cria|crie|criar|faz|faça|faca|fazer|desenha|desenhe|desenhar|produz|produza|monta|monte|manda|me\s+d[áa])(?=\s)[^.?!\n]{0,25}\b(imagem|imagens|foto|fotos|figura|desenho|ilustra[çc][ãa]o|arte|logo|logotipo|wallpaper|papel de parede|banner|thumbnail|thumb)\b/i;
 const NOT_IMAGE = /legenda|descri|texto|an[úu]ncio|copy|analis|roteiro|e-?mail|mensagem/i;
 const isImageRequest = (t: string) => IMAGE_INTENT.test(t) && !NOT_IMAGE.test(t);
+const APP_INTENT =
+  /\b(cria|crie|criar|faz|faça|faca|fazer|monta|monte|desenvolve|desenvolva|programa|programe|gera|gere|constr[óo]i)(?=\s)[^.?!\n]{0,30}\b(app|aplicativo|jogo|jogos|game|games|site|p[áa]gina|calculadora|ferramenta|landing|quiz|joguinho)\b/i;
+const VIDEO_INTENT =
+  /\b(cria|crie|criar|faz|faça|faca|fazer|monta|monte|gera|gere|edita|edite|produz|produza)(?=\s)[^.?!\n]{0,25}\b(v[íi]deo|reels?|tiktok|short|clipe)\b/i;
+const NOT_VIDEO = /roteiro|legenda|ideia|script|t[íi]tulo/i;
 
 // ───────────────────────── Utilidades ─────────────────────────
 const uid = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : String(Date.now() + Math.random()));
@@ -236,6 +250,9 @@ export default function Home() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
   const [smart, setSmart] = useState(false);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const liveVideos = useRef(new Set<string>());
   const [modelInfo, setModelInfo] = useState('');
   const [listening, setListening] = useState(false);
   const [toast, setToast] = useState('');
@@ -269,12 +286,23 @@ export default function Home() {
       if (res.status === 401) return logout(false);
       const data = await res.json();
       if (data.user) {
+        loadSkills(t);
         setUser(data.user);
         setUsage(data.usage || { chat: 0, image: 0 });
         setPendingCount(data.pending || 0);
       }
     } catch {
       /* sem conexão: mantém o que tem */
+    }
+  }
+
+  async function loadSkills(t = token) {
+    try {
+      const res = await fetch('/api/skills', { method: 'POST', headers: { Authorization: `Bearer ${t}` } });
+      const data = await res.json();
+      if (data.skills) setSkills(data.skills);
+    } catch {
+      /* ignora */
     }
   }
 
@@ -338,6 +366,14 @@ export default function Home() {
     setInput('');
     setPendingImage('');
     setDrawer(false);
+  }
+
+  const allTools: Tool[] = [
+    ...TOOLS,
+    ...skills.map((sk) => ({ id: `skill:${sk.id}`, icon: sk.icon || '⚡', title: sk.name, desc: sk.desc || 'Skill', template: sk.template || '' })),
+  ];
+  function findTool(id?: string) {
+    return allTools.find((t) => t.id === id);
   }
 
   function pickTool(t: Tool) {
@@ -422,6 +458,13 @@ export default function Home() {
     let usedMode = mode;
     // "gera uma imagem de..." vira criação de imagem; com foto anexada, vira edição a partir da foto.
     if (!opts?.regenerate && ['', 'imagem', 'foto'].includes(usedMode) && isImageRequest(text)) usedMode = 'imagem';
+    else if (!opts?.regenerate && !usedMode && !image && VIDEO_INTENT.test(text) && !NOT_VIDEO.test(text)) usedMode = 'video';
+    else if (!opts?.regenerate && !usedMode && !image && APP_INTENT.test(text)) usedMode = 'app';
+    // Pedido de ajuste depois de um app criado continua no modo app.
+    if (!opts?.regenerate && !usedMode && !image && history.some((m) => m.role === 'assistant' && extractHtml(m.content)?.complete)) {
+      const lastA = [...history].reverse().find((m) => m.role === 'assistant');
+      if (lastA && extractHtml(lastA.content)) usedMode = 'app';
+    }
 
     if (opts?.regenerate) {
       // Refazer: apaga a última resposta e reenvia a última pergunta.
@@ -452,7 +495,8 @@ export default function Home() {
 
     const replyId = uid();
     const isImageJob = usedMode === 'imagem';
-    const placeholder: Message = { id: replyId, role: 'assistant', content: '', kind: isImageJob ? 'image' : 'text' };
+    const isVideoJob = usedMode === 'video';
+    const placeholder: Message = { id: replyId, role: 'assistant', content: '', kind: isImageJob ? 'image' : isVideoJob ? 'video' : 'text' };
     updateConversation(convId, (c) => ({ ...c, messages: [...c.messages, placeholder], updatedAt: Date.now() }));
     const patch = (p: Partial<Message>) =>
       updateConversation(convId, (c) => ({ ...c, messages: c.messages.map((m) => (m.id === replyId ? { ...m, ...p } : m)) }));
@@ -462,7 +506,38 @@ export default function Home() {
     abortRef.current = controller;
 
     try {
-      if (isImageJob) {
+      if (isVideoJob) {
+        patch({ note: '📝 Escrevendo o roteiro…' });
+        const pr = await apiFetch('/api/video-plan', { prompt: text, scenes: 5 }, controller.signal);
+        const plan = await pr.json();
+        if (!pr.ok || !plan.scenes) throw new Error(errorText(plan, 'Não consegui criar o roteiro'));
+        const images: string[] = [];
+        for (let i = 0; i < plan.scenes.length; i++) {
+          patch({ note: `🎨 Criando cena ${i + 1} de ${plan.scenes.length}…` });
+          const ir = await apiFetch('/api/image', { prompt: plan.scenes[i].image_prompt, formato: 'vertical', raw: true }, controller.signal);
+          const idata = await ir.json();
+          if (!ir.ok || !idata.image) throw new Error(errorText(idata, `Não consegui criar a cena ${i + 1}`));
+          images.push(idata.image);
+        }
+        patch({ note: '🎬 Montando o vídeo com música… deixe esta tela aberta' });
+        const vid = await renderVideo({
+          images,
+          captions: plan.scenes.map((sc: any) => sc.caption),
+          title: plan.title || text,
+          cta: plan.cta || '',
+          music: plan.music || 'upbeat',
+          onProgress: (p) => patch({ note: `🎬 Montando o vídeo… ${Math.round(p * 100)}% (deixe esta tela aberta)` }),
+        });
+        liveVideos.current.add(vid.url);
+        const roteiro = plan.scenes.map((sc: any, i: number) => `${i + 1}. ${sc.caption}`).join('\n');
+        patch({
+          video: vid.url,
+          videoExt: vid.ext,
+          image: images[0],
+          note: undefined,
+          content: `**${plan.title || 'Seu vídeo'}**\n\n${roteiro}\n\n👉 ${plan.cta || ''}`,
+        });
+      } else if (isImageJob) {
         const res = await apiFetch('/api/image', { prompt: text, formato: imageFormat, image: image || undefined }, controller.signal);
         const data = await res.json();
         if (!res.ok || !data.image) throw new Error(errorText(data, 'Não consegui criar a imagem'));
@@ -472,11 +547,12 @@ export default function Home() {
           '/api/chat',
           {
             message: text,
-            mode: usedMode || undefined,
+            mode: usedMode && !usedMode.startsWith('skill:') ? usedMode : undefined,
             image: image || undefined,
             smart: smart || undefined,
+            skill: usedMode.startsWith('skill:') ? usedMode.slice(6) : undefined,
             history: history
-              .filter((m) => m.kind !== 'image' && !m.error && m.content)
+              .filter((m) => m.kind !== 'image' && m.kind !== 'video' && !m.error && m.content)
               .slice(-12)
               .map((m) => ({ role: m.role, content: m.content })),
           },
@@ -564,7 +640,7 @@ export default function Home() {
     w.document.close();
   }
 
-  const activeTool = toolById(mode);
+  const activeTool = findTool(mode);
   const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
 
   // ───────────── Login ─────────────
@@ -606,10 +682,10 @@ export default function Home() {
                 <div className="absolute -right-4 bottom-[-50px] w-32 h-32 rounded-full bg-white/5" />
                 <p className="text-sm opacity-80 mb-1">Olá! 👋</p>
                 <h2 className="text-2xl font-bold leading-snug mb-2">O que vamos vender hoje?</h2>
-                <p className="text-sm opacity-85">Escolha uma ferramenta ou escreva qualquer pedido. Também crio imagens, analiso fotos e monto planilhas para baixar.</p>
+                <p className="text-sm opacity-85">Escolha uma ferramenta ou escreva qualquer pedido. Crio imagens, vídeos, apps e jogos, analiso fotos e monto planilhas para baixar.</p>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                {TOOLS.map((t) => (
+                {allTools.map((t) => (
                   <button
                     key={t.id}
                     onClick={() => pickTool(t)}
@@ -628,15 +704,44 @@ export default function Home() {
                 <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                   {m.role === 'user' ? (
                     <div className="max-w-[85%] bg-[#0D7377] text-white rounded-2xl rounded-br-md px-4 py-3 shadow-sm">
-                      {m.mode && toolById(m.mode) && (
-                        <div className="text-[11px] opacity-80 mb-1">{toolById(m.mode)!.icon} {toolById(m.mode)!.title}</div>
+                      {m.mode && findTool(m.mode) && (
+                        <div className="text-[11px] opacity-80 mb-1">{findTool(m.mode)!.icon} {findTool(m.mode)!.title}</div>
                       )}
                       {m.image && <img src={m.image} alt="Foto enviada" className="rounded-xl mb-2 max-h-60 w-auto" />}
                       {m.content && <p className="whitespace-pre-wrap text-[15px] leading-relaxed">{m.content}</p>}
                     </div>
                   ) : (
                     <div className={`w-full max-w-[95%] bg-white rounded-2xl rounded-bl-md px-4 py-3 shadow-sm border ${m.error ? 'border-red-200' : 'border-gray-100'}`}>
-                      {m.kind === 'image' ? (
+                      {m.kind === 'video' ? (
+                        m.video && liveVideos.current.has(m.video) ? (
+                          <div>
+                            <video src={m.video} controls playsInline className="rounded-xl w-full max-w-xs mx-auto bg-black" />
+                            <div className="md text-[15px] mt-3" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />
+                            <div className="flex gap-2 mt-3 flex-wrap">
+                              <a href={m.video} download={`${fileBase(m.content)}.${m.videoExt || 'webm'}`} className="flex items-center gap-1.5 text-sm font-medium bg-[#0D7377] text-white rounded-xl px-3 py-2">
+                                <Svg name="download" className="w-4 h-4" /> Baixar vídeo
+                              </a>
+                              {m.id === lastAssistantId && !loading && (
+                                <button onClick={() => send({ regenerate: true })} className="flex items-center gap-1.5 text-sm font-medium bg-gray-100 rounded-xl px-3 py-2">
+                                  <Svg name="redo" className="w-4 h-4" /> Outro vídeo
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ) : m.content && !m.error ? (
+                          <div>
+                            {m.image && <img src={m.image} alt="" className="rounded-xl w-40 mb-2 opacity-70" />}
+                            <div className="md text-[15px]" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />
+                            <p className="text-xs text-gray-400 mt-2">O vídeo fica disponível só enquanto o app está aberto. Toque em Refazer para gerar de novo.</p>
+                          </div>
+                        ) : m.error ? (
+                          <div className="md text-[15px]" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />
+                        ) : (
+                          <div className="aspect-[9/16] w-full max-w-[220px] rounded-xl bg-gradient-to-br from-[#0D7377]/20 to-gray-200 animate-pulse flex items-center justify-center text-sm text-gray-600 text-center p-4">
+                            {m.note || '🎥 Preparando…'}
+                          </div>
+                        )
+                      ) : m.kind === 'image' ? (
                         m.image ? (
                           <div>
                             <img src={m.image} alt={m.content} className="rounded-xl w-full" />
@@ -659,8 +764,17 @@ export default function Home() {
                         )
                       ) : m.content ? (
                         <>
-                          <div className="md text-[15px]" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />
-                          {!(loading && m.id === lastAssistantId) && !m.error && (
+                          {(() => {
+                            const app = extractHtml(m.content);
+                            if (!app) return <div className="md text-[15px]" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />;
+                            return (
+                              <>
+                                {app.text && <div className="md text-[15px]" dangerouslySetInnerHTML={{ __html: renderMarkdown(app.text) }} />}
+                                <AppCard code={app.code} complete={app.complete && !(loading && m.id === lastAssistantId)} token={token} onToast={showToast} />
+                              </>
+                            );
+                          })()}
+                          {!(loading && m.id === lastAssistantId) && !m.error && !extractHtml(m.content) && (
                             <MessageActions
                               onCopy={() => copy(m.content)}
                               onSpeak={() => speak(m.content)}
@@ -815,6 +929,17 @@ export default function Home() {
                 🩺 Testar as IAs
               </button>
             )}
+            {user.role === 'admin' && (
+              <button
+                onClick={() => {
+                  setSkillsOpen(true);
+                  setDrawer(false);
+                }}
+                className="mx-3 mt-2 flex items-center gap-2 border border-gray-200 text-gray-600 rounded-xl px-3 py-2.5 text-sm font-medium"
+              >
+                ⚡ Skills ({skills.length})
+              </button>
+            )}
             <button onClick={newChat} className="m-3 flex items-center justify-center gap-2 bg-[#0D7377] text-white rounded-xl py-2.5 font-medium">
               <Svg name="plus" className="w-4 h-4" /> Nova conversa
             </button>
@@ -846,6 +971,9 @@ export default function Home() {
         </div>
       )}
 
+      {skillsOpen && (
+        <SkillsPanel token={token} skills={skills} onChange={() => loadSkills()} onClose={() => setSkillsOpen(false)} onToast={showToast} />
+      )}
       {diagOpen && <DiagPanel token={token} onClose={() => setDiagOpen(false)} />}
 
       {adminOpen && (
