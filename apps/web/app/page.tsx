@@ -89,6 +89,9 @@ const APP_INTENT =
   /\b(cria|crie|criar|faz|faça|faca|fazer|monta|monte|desenvolve|desenvolva|programa|programe|gera|gere|constr[óo]i)(?=\s)[^.?!\n]{0,30}\b(app|aplicativo|jogo|jogos|game|games|site|p[áa]gina|calculadora|ferramenta|landing|quiz|joguinho)\b/i;
 const VIDEO_INTENT =
   /\b(cria|crie|criar|faz|faça|faca|fazer|monta|monte|gera|gere|edita|edite|produz|produza)(?=\s)[^.?!\n]{0,25}\b(v[íi]deo|reels?|tiktok|short|clipe)\b/i;
+// Perguntas que pedem informação atual ligam a pesquisa na web sozinhas.
+const WEB_INTENT =
+  /\b(pesquis\w*|procur\w*|busqu\w*|busca|na internet|na web|no google|hoje|atualmente|atual|agora|últim[oa]s?|not[íi]cias?|cota[çc][ãa]o|d[óo]lar|taxa selic|selic|pre[çc]o m[ée]dio|quanto custa|quanto est[áa]|valor do m[²2]|metro quadrado|lan[çc]amentos?|em 20\d\d)\b/i;
 const NOT_VIDEO = /roteiro|legenda|ideia|script|t[íi]tulo/i;
 
 // ───────────────────────── Utilidades ─────────────────────────
@@ -250,6 +253,7 @@ export default function Home() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
   const [smart, setSmart] = useState(false);
+  const [web, setWeb] = useState(false);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const liveVideos = useRef(new Set<string>());
@@ -494,6 +498,7 @@ export default function Home() {
     }
 
     const replyId = uid();
+    const useWeb = !image && !['app', 'imagem', 'video', 'planilha'].includes(usedMode) && (web || WEB_INTENT.test(text));
     const isImageJob = usedMode === 'imagem';
     const isVideoJob = usedMode === 'video';
     const placeholder: Message = { id: replyId, role: 'assistant', content: '', kind: isImageJob ? 'image' : isVideoJob ? 'video' : 'text' };
@@ -550,6 +555,7 @@ export default function Home() {
             mode: usedMode && !usedMode.startsWith('skill:') ? usedMode : undefined,
             image: image || undefined,
             smart: smart || undefined,
+            web: useWeb || undefined,
             skill: usedMode.startsWith('skill:') ? usedMode.slice(6) : undefined,
             history: history
               .filter((m) => m.kind !== 'image' && m.kind !== 'video' && !m.error && m.content)
@@ -575,12 +581,14 @@ export default function Home() {
           acc += decoder.decode(value, { stream: true });
           const now = Date.now();
           if (now - last > 60) {
-            patch({ content: acc });
+            const st = [...acc.matchAll(/\u27E6([^\u27E7]*)\u27E7/g)].pop()?.[1];
+            patch({ content: acc.replace(/\u27E6[^\u27E7]*\u27E7\n?/g, ''), note: st });
             last = now;
           }
         }
         acc += decoder.decode();
-        patch({ content: stripThink(acc) || 'Desculpe, não recebi resposta. Toque em Refazer.' });
+        acc = acc.replace(/\u27E6[^\u27E7]*\u27E7\n?/g, '');
+        patch({ content: stripThink(acc) || 'Desculpe, não recebi resposta. Toque em Refazer.', note: undefined });
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') {
@@ -788,7 +796,8 @@ export default function Home() {
                           )}
                         </>
                       ) : (
-                        <div className="flex gap-1.5 py-1">
+                        <div className="flex items-center gap-2 py-1">
+                          {m.note && <span className="text-sm text-gray-500">{m.note}</span>}
                           {[0, 150, 300].map((d) => (
                             <span key={d} className="w-2 h-2 bg-[#0D7377]/60 rounded-full animate-bounce" style={{ animationDelay: `${d}ms` }} />
                           ))}
@@ -807,8 +816,16 @@ export default function Home() {
       {/* Área de digitação */}
       <footer className="shrink-0 bg-white border-t border-gray-200 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] z-10">
         <div className="max-w-3xl mx-auto">
-          {(activeTool || pendingImage || smart) && (
+          {(activeTool || pendingImage || smart || web) && (
             <div className="flex items-center gap-2 mb-2 flex-wrap">
+              {web && (
+                <span className="inline-flex items-center gap-1.5 bg-sky-100 text-sky-800 text-xs font-semibold rounded-full pl-3 pr-1 py-1">
+                  🌐 Pesquisar na web
+                  <button onClick={() => setWeb(false)} className="p-1 rounded-full hover:bg-black/5" aria-label="Desligar pesquisa">
+                    <Svg name="close" className="w-3.5 h-3.5" />
+                  </button>
+                </span>
+              )}
               {smart && (
                 <span className="inline-flex items-center gap-1.5 bg-violet-100 text-violet-800 text-xs font-semibold rounded-full pl-3 pr-1 py-1">
                   🧠 Pensar mais
@@ -859,6 +876,16 @@ export default function Home() {
             >
               🧠
             </button>
+            <button
+              onClick={() => {
+                setWeb((v) => !v);
+                showToast(web ? 'Pesquisa na web desligada' : 'Vou pesquisar na internet antes de responder');
+              }}
+              className={`p-2.5 rounded-full shrink-0 text-lg leading-none ${web ? 'bg-sky-100' : 'grayscale opacity-60 hover:bg-gray-100'}`}
+              aria-label="Pesquisar na web"
+            >
+              🌐
+            </button>
             <textarea
               ref={inputRef}
               rows={1}
@@ -870,7 +897,7 @@ export default function Home() {
                   send();
                 }
               }}
-              placeholder={mode === 'imagem' ? (pendingImage ? 'O que fazer com a foto? Ex.: em cima de um dragão' : 'Descreva a imagem…') : pendingImage ? 'Pergunte ou peça uma imagem nova…' : 'Digite sua mensagem…'}
+              placeholder={mode === 'imagem' ? (pendingImage ? 'O que fazer com a foto? Ex.: em cima de um dragão' : 'Descreva a imagem…') : pendingImage ? 'Pergunte ou peça uma imagem nova…' : 'Mensagem…'}
               className="flex-1 resize-none border border-gray-300 rounded-3xl px-4 py-3 text-[15px] leading-snug focus:outline-none focus:border-[#0D7377] focus:ring-1 focus:ring-[#0D7377] max-h-[180px]"
             />
             {canDictate && !input.trim() && !loading ? (

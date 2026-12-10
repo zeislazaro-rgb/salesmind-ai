@@ -171,6 +171,7 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     image?: string;
     smart?: boolean;
     skill?: string;
+    web?: boolean;
     history?: { role?: string; content?: string }[];
   };
   try {
@@ -220,8 +221,59 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     }
   }
 
+  const maxTokens = mode === 'app' ? 16000 : 4000;
+  const temperature = mode === 'app' ? 0.5 : 0.7;
+
+  // Pesquisa na web: o servidor busca, lê as páginas e a IA responde com as fontes.
+  if (body.web) {
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const enc = new TextEncoder();
+    const status = (t: string) => writer.write(enc.encode(`\u27E6${t}\u27E7\n`));
+    (async () => {
+      try {
+        const sources = await webResearch(env, message, history, status);
+        const ctxText = sources.length
+          ? sources.map((s, i) => `[${i + 1}] ${s.title} — ${s.url}\n${s.text}`).join('\n\n---\n\n')
+          : '(nenhuma fonte encontrada)';
+        const today = new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10);
+        const webMessages: Msg[] = [
+          {
+            role: 'system',
+            content: `${system}\n\nHoje é ${today}. Você pesquisou na internet e encontrou as fontes abaixo. Responda usando essas fontes, citando com [1], [2]... logo depois de cada informação. Se as fontes não tiverem a resposta, diga isso com honestidade em vez de inventar. Termine com "**Fontes:**" e a lista numerada (título — link) só das fontes que você usou.\n\nFONTES:\n${ctxText}`,
+          },
+          ...history,
+          { role: 'user', content: message },
+        ];
+        await status(sources.length ? `✍️ Escrevendo a resposta com ${sources.length} fontes…` : '✍️ Escrevendo a resposta…');
+        const out = await openTextStream(env, webMessages, Boolean(body.smart), maxTokens, temperature);
+        const reader = out.stream.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await writer.write(value);
+        }
+      } catch (e: any) {
+        await writer.write(enc.encode(`\n⚠️ Não consegui terminar a pesquisa: ${String(e?.message || e).slice(0, 200)}`));
+      } finally {
+        await writer.close();
+      }
+    })();
+    return textStreamResponse(readable, 'web');
+  }
+
+  try {
+    const out = await openTextStream(env, messages, Boolean(body.smart), maxTokens, temperature);
+    return textStreamResponse(out.stream, out.model);
+  } catch (err: any) {
+    return json({ error: 'Erro ao processar mensagem', details: String(err?.message || err) }, 500);
+  }
+}
+
+// Abre a resposta em streaming no primeiro modelo que responder (NVIDIA → reserva Cloudflare).
+async function openTextStream(env: Env, messages: Msg[], smart: boolean, maxTokens: number, temperature: number) {
   if (env.NVIDIA_API_KEY) {
-    const models = [env.NVIDIA_MODEL, ...(body.smart ? SMART_MODELS : TEXT_MODELS)].filter(
+    const models = [env.NVIDIA_MODEL, ...(smart ? SMART_MODELS : TEXT_MODELS)].filter(
       (m, i, a): m is string => !!m && a.indexOf(m) === i,
     );
     for (const model of models) {
@@ -232,11 +284,11 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
         const res = await fetch(NVIDIA_CHAT_URL, {
           method: 'POST',
           headers: nvidiaHeaders(env, true),
-          body: JSON.stringify({ model, messages, max_tokens: mode === 'app' ? 16000 : 4000, temperature: mode === 'app' ? 0.5 : 0.7, stream: true }),
+          body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature, stream: true }),
           signal: ctrl.signal,
         });
         clearTimeout(timer);
-        if (res.ok && res.body) return textStreamResponse(sseToText(res.body), `nvidia:${model}`);
+        if (res.ok && res.body) return { stream: sseToText(res.body), model: `nvidia:${model}` };
         console.error('NVIDIA chat falhou:', model, res.status, (await res.text()).slice(0, 300));
       } catch (e) {
         clearTimeout(timer);
@@ -244,13 +296,165 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
       }
     }
   }
+  const text = (await workersAIChat(env, messages)) || 'Desculpe, não consegui responder agora.';
+  return { stream: new Response(text).body!, model: CF_TEXT_MODEL };
+}
 
-  try {
-    const text = await workersAIChat(env, messages);
-    return textStreamResponse(text || 'Desculpe, não consegui responder agora.', CF_TEXT_MODEL);
-  } catch (err: any) {
-    return json({ error: 'Erro ao processar mensagem', details: String(err?.message || err) }, 500);
+// ───────────────────────── Pesquisa na web (o "computador" do SalesMind na Cloudflare) ─────────────────────────
+interface WebResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+const UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36';
+const decodeEntities = (t: string) =>
+  t
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+const stripTags = (h: string) => decodeEntities(h.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+const SKIP_HOSTS = /(duckduckgo\.com|bing\.com|microsoft\.com|google\.|youtube\.com\/redirect|msn\.com\/en-us\/feed)/i;
+
+function parseResults(html: string): WebResult[] {
+  const out: WebResult[] = [];
+  const seen = new Set<string>();
+  const re = /<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < 12) {
+    let href = decodeEntities(m[1]);
+    const uddg = href.match(/[?&]uddg=([^&]+)/);
+    if (uddg) href = decodeURIComponent(uddg[1]);
+    const bingU = href.match(/bing\.com\/ck\/a\?.*?[?&]u=a1([^&]+)/);
+    if (bingU) {
+      try {
+        href = atob(bingU[1].replace(/-/g, '+').replace(/_/g, '/'));
+      } catch {
+        /* ignora */
+      }
+    }
+    if (href.startsWith('//')) href = 'https:' + href;
+    if (!/^https?:\/\//.test(href) || SKIP_HOSTS.test(href) || /\/y\.js\?|ad_domain|ad_provider/.test(href)) continue;
+    const title = stripTags(m[2]);
+    if (title.length < 8) continue;
+    const key = href.replace(/[#?].*$/, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // trecho logo depois do link
+    const after = stripTags(html.slice(re.lastIndex, re.lastIndex + 900)).slice(0, 240);
+    out.push({ title: title.slice(0, 140), url: href, snippet: after });
   }
+  return out;
+}
+
+async function searchWeb(q: string): Promise<WebResult[]> {
+  const engines = [
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}&kl=br-pt`,
+    `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}&kl=br-pt`,
+    `https://www.bing.com/search?q=${encodeURIComponent(q)}&setlang=pt-BR&cc=BR`,
+  ];
+  for (const url of engines) {
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'pt-BR,pt;q=0.9' }, signal: AbortSignal.timeout(8000) });
+      if (!res.ok) continue;
+      const results = parseResults(await res.text());
+      if (results.length >= 2) return results;
+    } catch {
+      /* tenta o próximo buscador */
+    }
+  }
+  return [];
+}
+
+function extractPageText(html: string) {
+  const title = stripTags(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
+  const body = html
+    .replace(/<(script|style|noscript|svg|header|footer|nav|form|iframe)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>|<\/(p|div|li|h[1-6]|tr)>/gi, '\n');
+  const text = decodeEntities(body.replace(/<[^>]+>/g, ' '))
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length > 40)
+    .join('\n');
+  return { title, text };
+}
+
+async function readPage(url: string): Promise<{ title: string; text: string }> {
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'pt-BR,pt;q=0.9' }, signal: AbortSignal.timeout(8000) });
+    const type = res.headers.get('content-type') || '';
+    if (res.ok && type.includes('html')) {
+      const page = extractPageText(await res.text());
+      if (page.text.length > 500) return page;
+    }
+  } catch {
+    /* tenta pelo leitor */
+  }
+  // Páginas que dependem de JavaScript: leitor que abre a página num navegador e devolve o texto.
+  try {
+    const res = await fetch(`https://r.jina.ai/${url}`, { headers: { Accept: 'text/plain' }, signal: AbortSignal.timeout(12000) });
+    if (res.ok) {
+      const text = (await res.text()).replace(/\n{3,}/g, '\n\n');
+      return { title: text.match(/^Title:\s*(.*)$/m)?.[1] || '', text };
+    }
+  } catch {
+    /* sem texto */
+  }
+  return { title: '', text: '' };
+}
+
+async function webResearch(
+  env: Env,
+  question: string,
+  history: Msg[],
+  status: (t: string) => Promise<void>,
+): Promise<{ title: string; url: string; text: string }[]> {
+  await status('🧭 Planejando a pesquisa…');
+  const today = new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 10);
+  const ctx = history.slice(-4).map((m) => `${m.role}: ${String(m.content).slice(0, 400)}`).join('\n');
+  const plan: Msg[] = [
+    {
+      role: 'system',
+      content: `Hoje é ${today}. Crie de 1 a 3 buscas curtas para o Google que respondam à pergunta do usuário (em português, salvo se o assunto pedir inglês). Use o contexto da conversa para completar o que faltar (cidade, produto...). Responda SOMENTE com um array JSON de strings.`,
+    },
+    { role: 'user', content: `${ctx ? `Conversa:\n${ctx}\n\n` : ''}Pergunta: ${question}` },
+  ];
+  let queries: string[] = [question.slice(0, 200)];
+  if (env.NVIDIA_API_KEY) {
+    for (const m of ['deepseek-ai/deepseek-v4.1-flash', env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL]) {
+      try {
+        const raw = await nvidiaChat(env, m, plan, 600, 0.3);
+        const arr = JSON.parse(raw.match(/\[[\s\S]*\]/)?.[0] || '[]');
+        if (Array.isArray(arr) && arr.length) {
+          queries = arr.map(String).slice(0, 3);
+          break;
+        }
+      } catch {
+        /* próximo */
+      }
+    }
+  }
+
+  const all: WebResult[] = [];
+  for (const q of queries) {
+    await status(`🔎 Buscando: ${q}`);
+    for (const r of await searchWeb(q)) if (!all.some((x) => x.url === r.url)) all.push(r);
+  }
+  if (!all.length) return [];
+
+  const pick = all.slice(0, 5);
+  await status(`📄 Lendo ${pick.length} páginas…`);
+  const pages = await Promise.all(pick.map((r) => readPage(r.url)));
+  return pick
+    .map((r, i) => ({
+      title: pages[i].title || r.title,
+      url: r.url,
+      text: (pages[i].text || r.snippet).slice(0, 3500),
+    }))
+    .filter((p) => p.text.length > 60);
 }
 
 // FLUX entende melhor prompts em inglês: a IA de texto traduz e detalha o pedido antes.
@@ -456,6 +660,11 @@ async function handleDiag(env: Env) {
     }
     for (const m of IMAGE_MODELS) await run(`Imagem: ${m}`, async () => (await callGenAI(env, m, genPayload(m, 'a red apple', 1024, 1024))).model);
   }
+  await run('Pesquisa na web (buscador)', async () => {
+    const r = await searchWeb('imóveis Indaiatuba');
+    if (!r.length) throw new Error('buscador não devolveu resultados');
+    return `${r.length} resultados`;
+  });
   await run(`Reserva texto: ${CF_TEXT_MODEL}`, () => workersAIChat(env, ping));
   return json({ results });
 }
