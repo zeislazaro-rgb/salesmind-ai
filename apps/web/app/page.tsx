@@ -70,6 +70,12 @@ const TOOLS: Tool[] = [
 ];
 const toolById = (id?: string) => TOOLS.find((t) => t.id === id);
 
+// Pedido de imagem escrito no chat ("gera uma imagem de gato", "desenha um logo"...) vai direto para o gerador.
+const IMAGE_INTENT =
+  /\b(gera|gere|gerar|gerá|cria|crie|criar|faz|faça|faca|fazer|desenha|desenhe|desenhar|produz|produza|monta|monte|manda|me\s+d[áa])(?=\s)[^.?!\n]{0,25}\b(imagem|imagens|foto|fotos|figura|desenho|ilustra[çc][ãa]o|arte|logo|logotipo|wallpaper|papel de parede|banner|thumbnail|thumb)\b/i;
+const NOT_IMAGE = /legenda|descri|texto|an[úu]ncio|copy|analis|roteiro|e-?mail|mensagem/i;
+const isImageRequest = (t: string) => IMAGE_INTENT.test(t) && !NOT_IMAGE.test(t);
+
 // ───────────────────────── Utilidades ─────────────────────────
 const uid = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : String(Date.now() + Math.random()));
 const stripThink = (t: string) => t.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
@@ -394,6 +400,7 @@ export default function Home() {
     let text = (opts?.text ?? input).trim();
     let image = pendingImage;
     let usedMode = mode;
+    if (!opts?.regenerate && !image && (!usedMode || usedMode === 'imagem') && isImageRequest(text)) usedMode = 'imagem';
 
     if (opts?.regenerate) {
       // Refazer: apaga a última resposta e reenvia a última pergunta.
