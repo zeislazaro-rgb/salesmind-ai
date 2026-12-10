@@ -26,15 +26,16 @@ const CF_TEXT_MODEL = '@cf/zai-org/glm-4.7-flash';
 const CF_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 const NVIDIA_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const NVIDIA_GENAI_URL = 'https://ai.api.nvidia.com/v1/genai/';
-const DEFAULT_TEXT_MODEL = 'deepseek-ai/deepseek-v4.1-flash';
+const DEFAULT_TEXT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
 const SMART_TEXT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b'; // "Pensar mais"
 // Modelos de texto, do mais forte para o mais leve. Se um demorar ou falhar, passa para o próximo.
-const TEXT_MODELS = ['deepseek-ai/deepseek-v4-pro-0813', 'nvidia/nemotron-3-ultra-550b-a55b', 'deepseek-ai/deepseek-v4.1-flash'];
-const SMART_MODELS = ['moonshotai/kimi-k3.1-pro', 'deepseek-ai/deepseek-v4-pro-0813', 'nvidia/nemotron-3-ultra-550b-a55b', 'deepseek-ai/deepseek-v4.1-flash'];
+const TEXT_MODELS = ['nvidia/nemotron-3-ultra-550b-a55b', 'deepseek-ai/deepseek-v4-pro-0813', 'deepseek-ai/deepseek-v4.1-flash'];
+const SMART_MODELS = ['nvidia/nemotron-3-ultra-550b-a55b', 'moonshotai/kimi-k3.1-pro', 'deepseek-ai/deepseek-v4-pro-0813', 'deepseek-ai/deepseek-v4.1-flash'];
 // Modelos testados em ordem: se um falhar, tenta o próximo.
 const VISION_MODELS = [
-  'deepseek-ai/deepseek-v4.1-flash',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'nvidia/nemotron-nano-12b-v2-vl',
+  'deepseek-ai/deepseek-v4.1-flash',
   'meta/llama-4-maverick-17b-128e-instruct',
   'meta/llama-3.2-90b-vision-instruct',
   'microsoft/phi-4-multimodal-instruct',
@@ -245,7 +246,15 @@ async function buildImagePrompt(env: Env, prompt: string, edit = false) {
     { role: 'user', content: prompt },
   ];
   try {
-    if (env.NVIDIA_API_KEY) return await nvidiaChat(env, env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, instr, 400, 0.6);
+    if (env.NVIDIA_API_KEY) {
+      for (const m of [env.NVIDIA_MODEL || DEFAULT_TEXT_MODEL, 'deepseek-ai/deepseek-v4.1-flash']) {
+        try {
+          return await nvidiaChat(env, m, instr, 1500, 0.6);
+        } catch {
+          /* tenta o próximo */
+        }
+      }
+    }
     return (await workersAIChat(env, instr)) || prompt;
   } catch {
     return prompt;
